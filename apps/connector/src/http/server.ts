@@ -93,7 +93,11 @@ async function readJsonBody(request: IncomingMessage): Promise<unknown> {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-async function addBootstrapRoots(rules: RuleRepository, paths: string[]) {
+async function rollbackRoots(rules: RuleRepository, rootIds: string[]): Promise<void> {
+  await Promise.allSettled(rootIds.map((id) => rules.removeRoot(id)));
+}
+
+async function addBootstrapRoots(rules: RuleRepository, paths: string[]): Promise<{ scans: Awaited<ReturnType<RuleRepository["addRoot"]>>[]; rootIds: string[] }> {
   const addedRootIds: string[] = [];
   try {
     const scans = [];
@@ -102,11 +106,9 @@ async function addBootstrapRoots(rules: RuleRepository, paths: string[]) {
       addedRootIds.push(scan.root.id);
       scans.push(scan);
     }
-    return scans;
+    return { scans, rootIds: addedRootIds };
   } catch (error) {
-    await Promise.allSettled(
-      addedRootIds.map((id) => rules.removeRoot(id)),
-    );
+    await rollbackRoots(rules, addedRootIds);
     throw error;
   }
 }
@@ -125,7 +127,8 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
     const { pathname } = url;
 
     if (pathname === "/api/bootstrap" && request.method === "POST") {
-      if (!sessions.canBootstrap(request)) {
+      const reservation = sessions.reserveBootstrap(request);
+      if (reservation === null) {
         writeJson(response, 401, unauthorized(id));
         return;
       }
@@ -133,16 +136,20 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
         const body = await readJsonBody(request);
         if (!isBootstrapRequest(body)) {
           writeJson(response, 400, invalidRuleQuery(id));
+          sessions.abortBootstrap(reservation);
           return;
         }
-        const scans = await addBootstrapRoots(rules, body.roots);
-        const sessionToken = sessions.issueSession(request);
+        const registration = await addBootstrapRoots(rules, body.roots);
+        const sessionToken = sessions.commitBootstrap(reservation);
         if (sessionToken === null) {
+          await rollbackRoots(rules, registration.rootIds);
+          sessions.abortBootstrap(reservation);
           writeJson(response, 401, unauthorized(id));
           return;
         }
-        writeJson(response, 201, createEnvelope(id, { sessionToken, roots: scans.map((scan) => scan.root) }));
+        writeJson(response, 201, createEnvelope(id, { sessionToken, roots: registration.scans.map((scan) => scan.root) }));
       } catch {
+        sessions.abortBootstrap(reservation);
         writeJson(response, 400, invalidRuleQuery(id));
       }
       return;

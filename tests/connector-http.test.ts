@@ -283,8 +283,9 @@ test("does not roll back a root registered by an interleaved successful bootstra
     }
   }
   const sessions = {
-    canBootstrap: () => true,
-    issueSession: () => "session-token",
+    reserveBootstrap: () => Symbol("reservation"),
+    commitBootstrap: () => "session-token",
+    abortBootstrap: () => undefined,
     isAuthorized: () => true,
   };
   const connector = createConnectorServer({
@@ -315,6 +316,81 @@ test("does not roll back a root registered by an interleaved successful bootstra
     await connector.close();
     await rm(firstRoot, { recursive: true, force: true });
     await rm(secondRoot, { recursive: true, force: true });
+  }
+});
+
+test("reserves a bootstrap credential before scanning so a concurrent same-token request cannot register roots", async () => {
+  const firstRoot = await mkdtemp(path.join(tmpdir(), "skillstudio-reserve-first-"));
+  const secondRoot = await mkdtemp(path.join(tmpdir(), "skillstudio-reserve-second-"));
+  await writeFile(path.join(firstRoot, "AGENTS.md"), "first", "utf8");
+  await writeFile(path.join(secondRoot, "AGENTS.md"), "second", "utf8");
+  let releaseScan!: () => void;
+  const scanReleased = new Promise<void>((resolve) => { releaseScan = resolve; });
+  let enteredScan!: () => void;
+  const scanEntered = new Promise<void>((resolve) => { enteredScan = resolve; });
+  class BlockingRepository extends RuleRepository {
+    override async addRoot(inputPath: string) {
+      const scan = await super.addRoot(inputPath);
+      if (inputPath === firstRoot) {
+        enteredScan();
+        await scanReleased;
+      }
+      return scan;
+    }
+  }
+  const repository = new BlockingRepository();
+  const connector = createConnectorServer({ port: 0, rules: repository, bootstrapToken: "bootstrap-123" });
+  const port = await connector.listen();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const bootstrap = (roots: string[]) => fetch(`${baseUrl}/api/bootstrap`, {
+    method: "POST",
+    headers: { Authorization: "Bearer bootstrap-123", "Content-Type": "application/json" },
+    body: JSON.stringify({ roots }),
+  });
+  try {
+    const first = bootstrap([firstRoot]);
+    await scanEntered;
+    const second = await bootstrap([secondRoot]);
+    assert.equal(second.status, 401);
+    assert.equal(repository.listRoots().some((root) => root.path === secondRoot), false);
+    releaseScan();
+    assert.equal((await first).status, 201);
+  } finally {
+    await connector.close();
+    await rm(firstRoot, { recursive: true, force: true });
+    await rm(secondRoot, { recursive: true, force: true });
+  }
+});
+
+test("aborts and rolls back roots when scanning crosses bootstrap expiry", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "skillstudio-expired-bootstrap-"));
+  await writeFile(path.join(root, "AGENTS.md"), "expired", "utf8");
+  let now = 0;
+  class ExpiringRepository extends RuleRepository {
+    override async addRoot(inputPath: string) {
+      const scan = await super.addRoot(inputPath);
+      now = 60_000;
+      return scan;
+    }
+  }
+  const repository = new ExpiringRepository();
+  const connector = createConnectorServer({
+    port: 0,
+    rules: repository,
+    sessions: new RuleSessionStore("bootstrap-123", { now: () => now }),
+  });
+  const port = await connector.listen();
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/api/bootstrap`, {
+      method: "POST",
+      headers: { Authorization: "Bearer bootstrap-123", "Content-Type": "application/json" },
+      body: JSON.stringify({ roots: [root] }),
+    });
+    assert.equal(response.status, 401);
+    assert.equal(repository.listRoots().length, 0);
+  } finally {
+    await connector.close();
+    await rm(root, { recursive: true, force: true });
   }
 });
 

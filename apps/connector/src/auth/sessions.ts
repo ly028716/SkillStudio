@@ -18,7 +18,8 @@ function matches(left: string, right: string): boolean {
 /** In-memory local sessions issued from a caller-provided bootstrap credential. */
 export class RuleSessionStore {
   private readonly sessions = new Set<string>();
-  private bootstrapUsed = false;
+  private bootstrapState: "ready" | "reserved" | "used" = "ready";
+  private reservation: symbol | undefined;
   private readonly issuedAt: number;
   private readonly now: () => number;
 
@@ -37,18 +38,34 @@ export class RuleSessionStore {
 
   canBootstrap(request: IncomingMessage): boolean {
     const token = bearerToken(request);
-    return !this.bootstrapUsed
+    return this.bootstrapState === "ready"
       && this.bootstrapToken !== undefined
       && token !== null
       && this.now() - this.issuedAt < 60_000
       && matches(token, this.bootstrapToken);
   }
 
-  issueSession(request: IncomingMessage): string | null {
+  reserveBootstrap(request: IncomingMessage): symbol | null {
     if (!this.canBootstrap(request)) return null;
-    this.bootstrapUsed = true;
+    const reservation = Symbol("bootstrap");
+    this.bootstrapState = "reserved";
+    this.reservation = reservation;
+    return reservation;
+  }
+
+  commitBootstrap(reservation: symbol): string | null {
+    if (this.bootstrapState !== "reserved" || this.reservation !== reservation) return null;
+    if (this.now() - this.issuedAt >= 60_000) return null;
+    this.bootstrapState = "used";
+    this.reservation = undefined;
     const token = randomUUID();
     this.sessions.add(token);
     return token;
+  }
+
+  abortBootstrap(reservation: symbol): void {
+    if (this.bootstrapState !== "reserved" || this.reservation !== reservation) return;
+    this.bootstrapState = "ready";
+    this.reservation = undefined;
   }
 }
