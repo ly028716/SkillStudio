@@ -25,6 +25,7 @@ test("creates a versioned API envelope", () => {
 });
 
 test("models summaries separately from rule content details", () => {
+  // tsx only executes runtime assertions; `npm run typecheck` validates exported DTOs.
   const detail: RuleDetail = {
     schemaVersion: CONTRACT_SCHEMA_VERSION,
     id: "rule-1",
@@ -38,6 +39,11 @@ test("models summaries separately from rule content details", () => {
     toolStatus: "known_path",
     content: "# Workspace skill",
   };
+
+  const detailRules: RuleScanResult["rules"] = [
+    // @ts-expect-error RuleDetail must not be used in RuleScanResult.rules
+    detail,
+  ];
 
   const scan: RuleScanResult = {
     root: {
@@ -74,4 +80,5 @@ test("models summaries separately from rule content details", () => {
   assert.equal(scan.issues[0].schemaVersion, CONTRACT_SCHEMA_VERSION);
   assert.equal("content" in scan.rules[0], false);
   assert.equal(detail.content, "# Workspace skill");
+  assert.equal(detailRules[0].content, "# Workspace skill");
 });

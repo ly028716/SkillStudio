@@ -25,12 +25,13 @@ export interface RuleSummary {
   summary: string;
   contentVersion: string;
   toolStatus: RuleToolStatus;
+  content?: never;
 }
 
 /** Full document content is intentionally only returned by the rule detail API. */
-export interface RuleDetail extends RuleSummary {
+export type RuleDetail = Omit<RuleSummary, "content"> & {
   content: string;
-}
+};
 
 export interface RuleScanIssue {
   schemaVersion: typeof CONTRACT_SCHEMA_VERSION;
