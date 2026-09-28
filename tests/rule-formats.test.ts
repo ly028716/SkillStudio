@@ -14,7 +14,7 @@ test("classifies only the three supported rule file names", () => {
   assert.equal(classifyRuleFile("rules.md"), null);
 });
 
-test("summarizes BOM-prefixed Skill frontmatter without changing content", () => {
+test("summarizes BOM-prefixed Skill frontmatter", () => {
   const content = "\uFEFF---\nname: Workspace skill\ndescription: Keeps reviews focused.\n---\n\n# Body\n";
 
   const summary = summarizeRuleContent("skill", content, "skills");
@@ -23,7 +23,6 @@ test("summarizes BOM-prefixed Skill frontmatter without changing content", () =>
     title: "Workspace skill",
     summary: "Keeps reviews focused.",
   });
-  assert.equal(content, "\uFEFF---\nname: Workspace skill\ndescription: Keeps reviews focused.\n---\n\n# Body\n");
 });
 
 test("falls back to directory and first body line for Skills without frontmatter", () => {
@@ -33,7 +32,29 @@ test("falls back to directory and first body line for Skills without frontmatter
     title: "plain-skill",
     summary: "# Plain skill instructions",
   });
-  assert.equal(content, "\n\n# Plain skill instructions\nKeep original content intact.\n");
+});
+
+test("summarizes CRLF Skill frontmatter", () => {
+  const content = "---\r\nname: Windows skill\r\ndescription: Keeps CRLF metadata readable.\r\n---\r\n\r\n# Body\r\n";
+
+  assert.deepEqual(summarizeRuleContent("skill", content, "skills"), {
+    title: "Windows skill",
+    summary: "Keeps CRLF metadata readable.",
+  });
+});
+
+test("does not let empty Skill scalars consume the next metadata line", () => {
+  const emptyName = "---\nname:\ndescription: Description remains a description.\n---\n# Body\n";
+  const emptyDescription = "---\nname: Named skill\ndescription:\n---\n# Body summary\n";
+
+  assert.deepEqual(summarizeRuleContent("skill", emptyName, "fallback-directory"), {
+    title: "fallback-directory",
+    summary: "Description remains a description.",
+  });
+  assert.deepEqual(summarizeRuleContent("skill", emptyDescription, "ignored-directory"), {
+    title: "Named skill",
+    summary: "# Body summary",
+  });
 });
 
 test("uses directory and first non-empty body line for Claude and Agents files", () => {
@@ -48,8 +69,6 @@ test("uses directory and first non-empty body line for Claude and Agents files",
     title: "infra",
     summary: "Coordinate all agents.",
   });
-  assert.equal(claudeContent, "\n\n# Claude guidance\nUse concise answers.\n");
-  assert.equal(agentsContent, "\n  Coordinate all agents.\n\nMore details.\n");
 });
 
 test("reports discovery-only tool association states", () => {

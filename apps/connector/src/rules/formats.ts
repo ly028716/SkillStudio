@@ -73,7 +73,7 @@ function readSkillFrontmatter(content: string): {
 }
 
 function readYamlScalar(metadata: string, key: "name" | "description"): string | undefined {
-  const match = metadata.match(new RegExp(`^${key}:\\s*(.+?)\\s*$`, "m"));
+  const match = metadata.match(new RegExp(`^${key}:[ \\t]*([^\\r\\n]*?)[ \\t]*\\r?$`, "m"));
   if (!match) {
     return undefined;
   }
