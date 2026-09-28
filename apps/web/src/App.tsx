@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 
 import type { CapabilityFact, FactStatus, HarnessReport } from "@skillstudio/contracts";
 import { getHarnessReports } from "./api/client.js";
+import { RulesLibraryPage } from "./features/rules/RulesLibraryPage.js";
 
 const connectorBaseUrl = import.meta.env?.VITE_CONNECTOR_BASE_URL ?? "";
 
@@ -108,6 +109,7 @@ export function App() {
   const [reports, setReports] = useState<HarnessReport[] | null>(null);
   const [unavailable, setUnavailable] = useState(false);
   const [requestVersion, setRequestVersion] = useState(0);
+  const [page, setPage] = useState<"harness" | "rules">("harness");
 
   useEffect(() => {
     let current = true;
@@ -136,9 +138,10 @@ export function App() {
           <span><strong>SkillStudio</strong><small>Evidence Console</small></span>
         </a>
         <nav>
-          <a className="nav-item active" href="#workspace"><span aria-hidden="true">◫</span> 工作台</a>
-          <a className="nav-item" href="#matrix"><span aria-hidden="true">◌</span> Harness 能力</a>
-          <a className="nav-item" href="#boundary"><span aria-hidden="true">◇</span> M0 边界</a>
+          <a className={`nav-item ${page === "harness" ? "active" : ""}`} href="#workspace" onClick={() => setPage("harness")}><span aria-hidden="true">◫</span> 工作台</a>
+          <a className={`nav-item ${page === "harness" ? "active" : ""}`} href="#matrix" onClick={() => setPage("harness")}><span aria-hidden="true">◌</span> Harness 能力</a>
+          <a className={`nav-item ${page === "rules" ? "active" : ""}`} href="#rules" onClick={(event) => { event.preventDefault(); setPage("rules"); }}><span aria-hidden="true">▤</span> 规则库</a>
+          <a className="nav-item" href="#boundary" onClick={() => setPage("harness")}><span aria-hidden="true">◇</span> M0 边界</a>
         </nav>
         <div className="rail-note">
           <span className="muted-dot" aria-hidden="true" />
@@ -147,6 +150,7 @@ export function App() {
       </aside>
 
       <main id="workspace" className="workspace">
+        {page === "rules" ? <RulesLibraryPage baseUrl={connectorBaseUrl} /> : <>
         <header className="workspace-header">
           <div>
             <p className="breadcrumbs">工作台 <span>/</span> 本地能力基线</p>
@@ -185,6 +189,7 @@ export function App() {
           <h2 id="boundary-title">证据优先，执行另行验证</h2>
           <p>状态由安装、版本、执行与技能发现事实组成。展开每项可查看 Connector 返回的原始证据。</p>
         </section>
+        </>}
       </main>
     </div>
   );
