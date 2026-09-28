@@ -20,7 +20,7 @@ interface RootState {
 
 export class RuleRepositoryError extends Error {
   constructor(
-    readonly code: "INVALID_REQUEST" | "ROOT_UNAVAILABLE" | "PATH_OUTSIDE_ROOT" | "NOT_FOUND" | "LIMIT_EXCEEDED" | "UNSUPPORTED_PLATFORM",
+    readonly code: "INVALID_REQUEST" | "ROOT_UNAVAILABLE" | "PATH_OUTSIDE_ROOT" | "NOT_FOUND" | "LIMIT_EXCEEDED",
     message: string,
   ) {
     super(message);
@@ -32,9 +32,6 @@ export interface RuleRepositoryOptions {
   /** Test seam that runs after path validation and immediately before secure open. */
   beforeSecureOpenForTests?: (filePath: string) => void | Promise<void>;
 }
-
-/** O_NOFOLLOW is not atomically enforced by the Windows Node runtime. */
-export const supportsAtomicNoFollow = process.platform !== "win32" && typeof constants.O_NOFOLLOW === "number";
 
 function isWithinRoot(root: string, candidate: string): boolean {
   const relative = path.relative(root, candidate);
@@ -72,10 +69,6 @@ function sameFileIdentity(first: { dev: number; ino: number }, second: { dev: nu
  * Once the descriptor is verified, later pathname swaps cannot alter its bytes.
  */
 async function readRuleContent(root: string, filePath: string, beforeOpen?: RuleRepositoryOptions["beforeSecureOpenForTests"]): Promise<{ content: string; canonicalFile: string }> {
-  if (!supportsAtomicNoFollow) {
-    throw new RuleRepositoryError("UNSUPPORTED_PLATFORM", "当前平台无法原子地拒绝符号链接，已拒绝读取规则文件。");
-  }
-
   let initialStat: Awaited<ReturnType<typeof lstat>>;
   let initialCanonicalFile: string;
   try {
@@ -93,7 +86,10 @@ async function readRuleContent(root: string, filePath: string, beforeOpen?: Rule
 
   let handle;
   try {
-    handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const noFollow = process.platform !== "win32" && typeof constants.O_NOFOLLOW === "number"
+      ? constants.O_NOFOLLOW
+      : 0;
+    handle = await open(filePath, constants.O_RDONLY | noFollow);
   } catch (error: unknown) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ELOOP") throw new RuleRepositoryError("PATH_OUTSIDE_ROOT", "规则文件在打开时变为符号链接。");
