@@ -85,6 +85,25 @@ test("pairAndLoadRules bootstraps the in-memory Bearer session before loading ru
   }
 });
 
+test("restores paired rules when navigating back to the rules library with the retained App session", async () => {
+  const restorePairedRules = (library as Record<string, unknown>).restorePairedRules;
+  assert.equal(typeof restorePairedRules, "function", "expected retained-session restore helper to be exported");
+  const root = await mkdtemp(path.join(tmpdir(), "skillstudio-rules-return-"));
+  await writeFile(path.join(root, "CLAUDE.md"), "# Return to rules\n", "utf8");
+  const connector = createConnectorServer({ port: 0, bootstrapToken: "return-token" });
+  const port = await connector.listen();
+  try {
+    const appRetainedApi = createConnectorSessionClient(fetch, `http://127.0.0.1:${port}`);
+    await appRetainedApi.bootstrap("return-token", [root]);
+    const restored = await (restorePairedRules as (client: ConnectorSessionClient) => Promise<RuleSummary[]>)(appRetainedApi);
+    assert.equal(restored.length, 1);
+    assert.equal(restored[0]?.fileName, "CLAUDE.md");
+  } finally {
+    await connector.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("loadRuleDetail returns an explicit error state when detail retrieval fails", async () => {
   const loadRuleDetail = (library as Record<string, unknown>).loadRuleDetail;
   assert.equal(typeof loadRuleDetail, "function", "expected detail state helper to be exported");
