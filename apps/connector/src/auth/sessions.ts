@@ -1,5 +1,6 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
+import { performance } from "node:perf_hooks";
 
 function bearerToken(request: IncomingMessage): string | null {
   const value = request.headers.authorization;
@@ -25,7 +26,7 @@ export class RuleSessionStore {
     private readonly bootstrapToken: string | undefined,
     options: { now?: () => number } = {},
   ) {
-    this.now = options.now ?? Date.now;
+    this.now = options.now ?? (() => performance.now());
     this.issuedAt = this.now();
   }
 

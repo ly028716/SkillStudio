@@ -94,16 +94,18 @@ async function readJsonBody(request: IncomingMessage): Promise<unknown> {
 }
 
 async function addBootstrapRoots(rules: RuleRepository, paths: string[]) {
-  const existingRootIds = new Set(rules.listRoots().map((root) => root.id));
+  const addedRootIds: string[] = [];
   try {
     const scans = [];
-    for (const path of paths) scans.push(await rules.addRoot(path));
+    for (const path of paths) {
+      const scan = await rules.addRoot(path);
+      addedRootIds.push(scan.root.id);
+      scans.push(scan);
+    }
     return scans;
   } catch (error) {
     await Promise.allSettled(
-      rules.listRoots()
-        .filter((root) => !existingRootIds.has(root.id))
-        .map((root) => rules.removeRoot(root.id)),
+      addedRootIds.map((id) => rules.removeRoot(id)),
     );
     throw error;
   }

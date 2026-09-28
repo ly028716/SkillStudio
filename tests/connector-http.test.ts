@@ -262,6 +262,62 @@ test("rolls back every bootstrap root when one root is invalid, leaving the cred
   });
 });
 
+test("does not roll back a root registered by an interleaved successful bootstrap", async () => {
+  const firstRoot = await mkdtemp(path.join(tmpdir(), "skillstudio-rollback-first-"));
+  const secondRoot = await mkdtemp(path.join(tmpdir(), "skillstudio-rollback-second-"));
+  await writeFile(path.join(firstRoot, "AGENTS.md"), "first", "utf8");
+  await writeFile(path.join(secondRoot, "AGENTS.md"), "second", "utf8");
+  let enteredFailure!: () => void;
+  let releaseFailure!: () => void;
+  const failureEntered = new Promise<void>((resolve) => { enteredFailure = resolve; });
+  const failureReleased = new Promise<void>((resolve) => { releaseFailure = resolve; });
+  const invalidRoot = path.join(firstRoot, "missing");
+  class InterleavedRepository extends RuleRepository {
+    override async addRoot(inputPath: string) {
+      if (inputPath === invalidRoot) {
+        enteredFailure();
+        await failureReleased;
+        throw new Error("invalid root");
+      }
+      return super.addRoot(inputPath);
+    }
+  }
+  const sessions = {
+    canBootstrap: () => true,
+    issueSession: () => "session-token",
+    isAuthorized: () => true,
+  };
+  const connector = createConnectorServer({
+    port: 0,
+    rules: new InterleavedRepository(),
+    sessions: sessions as never,
+  });
+  const port = await connector.listen();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const bootstrap = (roots: string[]) => fetch(`${baseUrl}/api/bootstrap`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ roots }),
+  });
+  try {
+    const first = bootstrap([firstRoot, invalidRoot]);
+    await failureEntered;
+    const second = await bootstrap([secondRoot]);
+    assert.equal(second.status, 201);
+    releaseFailure();
+    assert.equal((await first).status, 400);
+
+    const listed = await fetch(`${baseUrl}/api/rules`, { headers: { Authorization: "Bearer session-token" } });
+    assert.equal(listed.status, 200);
+    assert.equal((await listed.json() as { data: RuleSummary[] }).data.length, 1);
+    assert.equal((await fetch(`${baseUrl}/api/rules`, { headers: { Authorization: "Bearer session-token" } })).status, 200);
+  } finally {
+    await connector.close();
+    await rm(firstRoot, { recursive: true, force: true });
+    await rm(secondRoot, { recursive: true, force: true });
+  }
+});
+
 test("returns a JSON NOT_FOUND error for missing paths", async () => {
   await withConnector(async (baseUrl) => {
     const response = await fetch(`${baseUrl}/missing`);
