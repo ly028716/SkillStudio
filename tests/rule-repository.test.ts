@@ -47,7 +47,7 @@ test("uses stable path-derived IDs and retains same-name files in separate direc
   const repository = new RuleRepository();
   const firstScan = await repository.addRoot(root);
   const expectedId = createHash("sha256")
-    .update(`${firstScan.root.path}\0first/AGENTS.md`)
+    .update(`${firstScan.root.path}first/AGENTS.md`)
     .digest("hex");
 
   assert.equal(firstScan.rules.length, 2);
@@ -67,7 +67,8 @@ test("skips symbolic links during scanning", async (t) => {
   await write(root, "real/AGENTS.md", "Real rule\n");
   const linkedFile = await write(outside, "AGENTS.md", "Outside rule\n");
   try {
-    await symlink(linkedFile, path.join(root, "linked-AGENTS.md"), "file");
+    await mkdir(path.join(root, "linked"), { recursive: true });
+    await symlink(linkedFile, path.join(root, "linked", "AGENTS.md"), "file");
   } catch (error: unknown) {
     if ((error as NodeJS.ErrnoException).code === "EPERM") {
       t.skip("symbolic links are unavailable");

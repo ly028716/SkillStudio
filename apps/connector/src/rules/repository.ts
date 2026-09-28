@@ -37,7 +37,7 @@ function normalizedRelativePath(root: string, file: string): string {
 }
 
 function ruleId(canonicalRoot: string, relativePath: string): string {
-  return createHash("sha256").update(`${canonicalRoot}\0${relativePath}`).digest("hex");
+  return createHash("sha256").update(`${canonicalRoot}${relativePath}`).digest("hex");
 }
 
 function contentVersion(content: string): string {
