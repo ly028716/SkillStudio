@@ -41,6 +41,7 @@ test("models summaries separately from rule content details", () => {
 
   const scan: RuleScanResult = {
     root: {
+      schemaVersion: CONTRACT_SCHEMA_VERSION,
       id: "root-1",
       path: "C:/workspace",
     },
@@ -58,10 +59,19 @@ test("models summaries separately from rule content details", () => {
         toolStatus: detail.toolStatus,
       },
     ],
-    issues: [],
+    issues: [
+      {
+        schemaVersion: CONTRACT_SCHEMA_VERSION,
+        code: "UNREADABLE_FILE",
+        message: "The file could not be read.",
+        relativePath: "unreadable/AGENTS.md",
+      },
+    ],
   };
 
   assert.equal(scan.rules[0].contentVersion, "sha256:abc123");
+  assert.equal(scan.root.schemaVersion, CONTRACT_SCHEMA_VERSION);
+  assert.equal(scan.issues[0].schemaVersion, CONTRACT_SCHEMA_VERSION);
   assert.equal("content" in scan.rules[0], false);
   assert.equal(detail.content, "# Workspace skill");
 });

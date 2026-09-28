@@ -9,6 +9,7 @@ export type RuleFormat = "skill" | "claude" | "agents";
 export type RuleToolStatus = "known_path" | "generic" | "unknown";
 
 export interface RuleRoot {
+  schemaVersion: typeof CONTRACT_SCHEMA_VERSION;
   id: string;
   path: string;
 }
@@ -32,6 +33,7 @@ export interface RuleDetail extends RuleSummary {
 }
 
 export interface RuleScanIssue {
+  schemaVersion: typeof CONTRACT_SCHEMA_VERSION;
   code: string;
   message: string;
   relativePath?: string;
