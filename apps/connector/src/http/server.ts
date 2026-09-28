@@ -8,6 +8,7 @@ import {
   createHarnessesService,
   type HarnessesService,
 } from "../harnesses/service.js";
+import { RuleSessionStore } from "../auth/sessions.js";
 import { RuleRepository, RuleRepositoryError } from "../rules/repository.js";
 
 const LOOPBACK_ADDRESS = "127.0.0.1";
@@ -24,6 +25,8 @@ interface ConnectorServerOptions {
   harnesses?: HarnessesService;
   rules?: RuleRepository;
   isRuleSessionAuthorized?: (request: IncomingMessage) => boolean;
+  sessions?: RuleSessionStore;
+  bootstrapToken?: string;
 }
 
 export interface ConnectorServer {
@@ -54,6 +57,12 @@ function unauthorized(requestId: string): { code: "UNAUTHORIZED"; message: strin
 }
 
 function parseRuleQuery(searchParams: URLSearchParams): { query?: string; format?: RuleFormat } | null {
+  const supported = new Set(["q", "format"]);
+  const seen = new Set<string>();
+  for (const [key] of searchParams) {
+    if (!supported.has(key) || seen.has(key)) return null;
+    seen.add(key);
+  }
   const query = searchParams.get("q");
   const format = searchParams.get("format");
   if (query !== null && query.length > 200) return null;
@@ -64,17 +73,62 @@ function parseRuleQuery(searchParams: URLSearchParams): { query?: string; format
   };
 }
 
+function isBootstrapRequest(value: unknown): value is { roots: string[] } {
+  return typeof value === "object"
+    && value !== null
+    && "roots" in value
+    && Array.isArray((value as { roots?: unknown }).roots)
+    && (value as { roots: unknown[] }).roots.every((root) => typeof root === "string");
+}
+
+async function readJsonBody(request: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of request) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += bytes.length;
+    if (size > 64 * 1024) throw new Error("body too large");
+    chunks.push(bytes);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
 export function createConnectorServer(options: ConnectorServerOptions): ConnectorServer {
   const requestId = options.requestId ?? randomUUID;
   const harnesses = options.harnesses ?? createHarnessesService({
     discoverHarnesses: options.discoverHarnesses ?? (async () => []),
   });
   const rules = options.rules ?? new RuleRepository();
-  const isRuleSessionAuthorized = options.isRuleSessionAuthorized ?? (() => true);
+  const sessions = options.sessions ?? new RuleSessionStore(options.bootstrapToken);
+  const isRuleSessionAuthorized = options.isRuleSessionAuthorized ?? ((request) => sessions.isAuthorized(request));
   const server = createServer(async (request, response) => {
     const id = requestId();
     const url = new URL(request.url ?? "/", `http://${LOOPBACK_ADDRESS}`);
     const { pathname } = url;
+
+    if (pathname === "/api/bootstrap" && request.method === "POST") {
+      if (!sessions.canBootstrap(request)) {
+        writeJson(response, 401, unauthorized(id));
+        return;
+      }
+      try {
+        const body = await readJsonBody(request);
+        if (!isBootstrapRequest(body)) {
+          writeJson(response, 400, invalidRuleQuery(id));
+          return;
+        }
+        const scans = await Promise.all(body.roots.map((root) => rules.addRoot(root)));
+        const sessionToken = sessions.issueSession(request);
+        if (sessionToken === null) {
+          writeJson(response, 401, unauthorized(id));
+          return;
+        }
+        writeJson(response, 201, createEnvelope(id, { sessionToken, roots: scans.map((scan) => scan.root) }));
+      } catch {
+        writeJson(response, 400, invalidRuleQuery(id));
+      }
+      return;
+    }
 
     if (request.method !== "GET") {
       writeJson(response, 404, notFound(id));
@@ -120,7 +174,14 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
         return;
       }
       try {
-        writeJson(response, 200, createEnvelope(id, await rules.getRule(decodeURIComponent(ruleId))));
+        let decodedRuleId: string;
+        try {
+          decodedRuleId = decodeURIComponent(ruleId);
+        } catch {
+          writeJson(response, 400, invalidRuleQuery(id));
+          return;
+        }
+        writeJson(response, 200, createEnvelope(id, await rules.getRule(decodedRuleId)));
       } catch (error) {
         if (error instanceof RuleRepositoryError && error.code === "NOT_FOUND") {
           writeJson(response, 404, notFound(id));

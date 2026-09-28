@@ -50,6 +50,16 @@ async function withRules(run: (rules: RuleRepository, summaries: RuleSummary[], 
   }
 }
 
+async function withRuleRoot(run: (root: string) => Promise<void>): Promise<void> {
+  const root = await mkdtemp(path.join(tmpdir(), "skillstudio-bootstrap-rules-"));
+  try {
+    await writeFile(path.join(root, "AGENTS.md"), "# Bootstrap rules\n\nRead from an authorized root.", "utf8");
+    await run(root);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
 function assertSafeJsonHeaders(response: Response): void {
   assert.equal(response.headers.get("content-type"), "application/json; charset=utf-8");
   assert.equal(response.headers.get("cache-control"), "no-store");
@@ -142,6 +152,70 @@ test("rejects malformed rule queries and unpaired sessions", async () => {
         requestId: "request-123",
       });
     }, { rules, isRuleSessionAuthorized: () => false });
+  });
+});
+
+test("fails closed by default and bootstraps a session with a scanned authorized root", async () => {
+  await withRuleRoot(async (root) => {
+    const connector = createConnectorServer({
+      port: 0,
+      requestId: () => "request-123",
+      bootstrapToken: "bootstrap-123",
+    });
+    const port = await connector.listen();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      const unpaired = await fetch(`${baseUrl}/api/rules`);
+      assert.equal(unpaired.status, 401);
+
+      const bootstrap = await fetch(`${baseUrl}/api/bootstrap`, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          Authorization: "Bearer bootstrap-123",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ roots: [root] }),
+      });
+      assert.equal(bootstrap.status, 201);
+      const body = await bootstrap.json() as { data: { sessionToken: string; roots: unknown[] } };
+      assert.equal(typeof body.data.sessionToken, "string");
+      assert.equal(body.data.roots.length, 1);
+
+      const rules = await fetch(`${baseUrl}/api/rules`, {
+        headers: { Authorization: `Bearer ${body.data.sessionToken}` },
+      });
+      assert.equal(rules.status, 200);
+      const listed = (await rules.json() as { data: RuleSummary[] }).data;
+      assert.equal(listed.length, 1);
+      assert.equal(listed[0]?.fileName, "AGENTS.md");
+      assert.equal(listed[0]?.summary, "# Bootstrap rules");
+    } finally {
+      await connector.close();
+    }
+  });
+});
+
+test("rejects unknown or repeated rule query parameters and malformed rule ids", async () => {
+  await withRules(async (rules) => {
+    await withConnector(async (baseUrl) => {
+      for (const path of [
+        "/api/rules?unknown=value",
+        "/api/rules?q=one&q=two",
+        "/api/rules?format=agents&format=skill",
+      ]) {
+        const response = await fetch(`${baseUrl}${path}`);
+        assert.equal(response.status, 400);
+      }
+
+      const malformedId = await fetch(`${baseUrl}/api/rules/%ZZ`, { signal: AbortSignal.timeout(1_000) });
+      assert.equal(malformedId.status, 400);
+      assert.deepEqual(await malformedId.json(), {
+        code: "INVALID_REQUEST",
+        message: "The rule query is invalid.",
+        requestId: "request-123",
+      });
+    }, { rules, isRuleSessionAuthorized: () => true });
   });
 });
 

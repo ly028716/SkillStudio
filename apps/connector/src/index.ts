@@ -2,6 +2,7 @@ import { discoverHarnesses } from "@skillstudio/harness-core";
 import type { HarnessDiscoveryPort } from "@skillstudio/contracts";
 
 import { createHarnessesService } from "./harnesses/service.js";
+import { RuleSessionStore } from "./auth/sessions.js";
 import { createConnectorServer } from "./http/server.js";
 import { parseConnectorPort } from "./port.js";
 import { RuleRepository } from "./rules/repository.js";
@@ -22,7 +23,12 @@ const harnesses = createHarnessesService({
     deepseekSourceCheckout: null,
   }),
 });
-const connector = createConnectorServer({ port, harnesses, rules: new RuleRepository() });
+const connector = createConnectorServer({
+  port,
+  harnesses,
+  rules: new RuleRepository(),
+  sessions: new RuleSessionStore(process.env.SKILLSTUDIO_BOOTSTRAP_TOKEN),
+});
 
 void connector.listen().then((listeningPort) => {
   process.stdout.write(`SkillStudio connector listening on http://127.0.0.1:${listeningPort}\n`);
