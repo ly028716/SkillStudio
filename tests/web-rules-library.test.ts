@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { tmpdir } from "node:os";
 import test from "node:test";
 
+import type { ConnectorSessionClient } from "../apps/web/src/api/client.js";
+import { createConnectorSessionClient } from "../apps/web/src/api/client.js";
 import type { RuleSummary } from "@skillstudio/contracts";
+import { createConnectorServer } from "../apps/connector/src/http/server.js";
 import * as library from "../apps/web/src/features/rules/RulesLibraryPage.js";
 
 const rules: RuleSummary[] = [
@@ -59,4 +65,30 @@ test("ruleStatusLabel describes known paths without claiming a rule is loaded", 
   assert.doesNotMatch(label("known_path"), /加载|loaded/i);
   assert.equal(label("generic"), "通用规则文件");
   assert.equal(label("unknown"), "工具归属待确认");
+});
+
+test("pairAndLoadRules bootstraps the in-memory Bearer session before loading rules", async () => {
+  const pairAndLoadRules = (library as Record<string, unknown>).pairAndLoadRules;
+  assert.equal(typeof pairAndLoadRules, "function", "expected paired rule loading helper to be exported");
+  const root = await mkdtemp(path.join(tmpdir(), "skillstudio-rules-page-"));
+  await writeFile(path.join(root, "AGENTS.md"), "# Paired rules\n", "utf8");
+  const connector = createConnectorServer({ port: 0, bootstrapToken: "pair-token" });
+  const port = await connector.listen();
+  try {
+    const api = createConnectorSessionClient(fetch, `http://127.0.0.1:${port}`);
+    const listed = await (pairAndLoadRules as (client: ConnectorSessionClient, token: string, roots: string[]) => Promise<RuleSummary[]>)(api, "pair-token", [root]);
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0]?.fileName, "AGENTS.md");
+  } finally {
+    await connector.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadRuleDetail returns an explicit error state when detail retrieval fails", async () => {
+  const loadRuleDetail = (library as Record<string, unknown>).loadRuleDetail;
+  assert.equal(typeof loadRuleDetail, "function", "expected detail state helper to be exported");
+  const api = { getRule: async () => Promise.reject(new Error("detail unavailable")) } as unknown as ConnectorSessionClient;
+  const result = await (loadRuleDetail as (client: ConnectorSessionClient, id: string) => Promise<{ status: string }>)(api, "missing-rule");
+  assert.deepEqual(result, { status: "error" });
 });

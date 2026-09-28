@@ -1,7 +1,7 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 
 import type { CapabilityFact, FactStatus, HarnessReport } from "@skillstudio/contracts";
-import { getHarnessReports } from "./api/client.js";
+import { createConnectorSessionClient, getHarnessReports } from "./api/client.js";
 import { RulesLibraryPage } from "./features/rules/RulesLibraryPage.js";
 
 const connectorBaseUrl = import.meta.env?.VITE_CONNECTOR_BASE_URL ?? "";
@@ -110,6 +110,7 @@ export function App() {
   const [unavailable, setUnavailable] = useState(false);
   const [requestVersion, setRequestVersion] = useState(0);
   const [page, setPage] = useState<"harness" | "rules">("harness");
+  const rulesApi = useMemo(() => createConnectorSessionClient(fetch, connectorBaseUrl), []);
 
   useEffect(() => {
     let current = true;
@@ -150,7 +151,7 @@ export function App() {
       </aside>
 
       <main id="workspace" className="workspace">
-        {page === "rules" ? <RulesLibraryPage baseUrl={connectorBaseUrl} /> : <>
+        {page === "rules" ? <RulesLibraryPage api={rulesApi} /> : <>
         <header className="workspace-header">
           <div>
             <p className="breadcrumbs">工作台 <span>/</span> 本地能力基线</p>
