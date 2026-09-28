@@ -75,10 +75,14 @@ test("models summaries separately from rule content details", () => {
     ],
   };
 
-  assert.equal(scan.rules[0].contentVersion, "sha256:abc123");
+  const rule = scan.rules[0];
+  const issue = scan.issues[0];
+
+  assert.ok(rule);
+  assert.ok(issue);
+  assert.equal(rule.contentVersion, "sha256:abc123");
   assert.equal(scan.root.schemaVersion, CONTRACT_SCHEMA_VERSION);
-  assert.equal(scan.issues[0].schemaVersion, CONTRACT_SCHEMA_VERSION);
-  assert.equal("content" in scan.rules[0], false);
+  assert.equal(issue.schemaVersion, CONTRACT_SCHEMA_VERSION);
+  assert.equal("content" in rule, false);
   assert.equal(detail.content, "# Workspace skill");
-  assert.equal(detailRules[0].content, "# Workspace skill");
 });

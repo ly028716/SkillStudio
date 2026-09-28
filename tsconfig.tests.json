@@ -1,0 +1,22 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "noEmit": true,
+    "types": ["node"],
+    "paths": {
+      "@skillstudio/contracts": [
+        "./packages/contracts/dist/index.d.ts"
+      ]
+    },
+    "tsBuildInfoFile": "./node_modules/.cache/skillstudio/contracts-tests.tsbuildinfo"
+  },
+  "include": [
+    "tests/contracts.test.ts"
+  ],
+  "references": [
+    {
+      "path": "./packages/contracts"
+    }
+  ]
+}
