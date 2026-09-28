@@ -2,6 +2,47 @@ export const CONTRACT_SCHEMA_VERSION = "2026-09-10" as const;
 
 export type HarnessKind = "codex" | "hermes" | "deepseek";
 
+/** The supported on-disk rule document formats for the first read-only release. */
+export type RuleFormat = "skill" | "claude" | "agents";
+
+/** How confidently the owning tool associates this document with a known path. */
+export type RuleToolStatus = "known_path" | "generic" | "unknown";
+
+export interface RuleRoot {
+  id: string;
+  path: string;
+}
+
+export interface RuleSummary {
+  schemaVersion: typeof CONTRACT_SCHEMA_VERSION;
+  id: string;
+  rootId: string;
+  relativePath: string;
+  fileName: "SKILL.md" | "CLAUDE.md" | "AGENTS.md";
+  format: RuleFormat;
+  title: string;
+  summary: string;
+  contentVersion: string;
+  toolStatus: RuleToolStatus;
+}
+
+/** Full document content is intentionally only returned by the rule detail API. */
+export interface RuleDetail extends RuleSummary {
+  content: string;
+}
+
+export interface RuleScanIssue {
+  code: string;
+  message: string;
+  relativePath?: string;
+}
+
+export interface RuleScanResult {
+  root: RuleRoot;
+  rules: RuleSummary[];
+  issues: RuleScanIssue[];
+}
+
 export type FactStatus =
   | "ready"
   | "blocked"

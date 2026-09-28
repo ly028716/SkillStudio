@@ -5,6 +5,8 @@ import {
   CONTRACT_SCHEMA_VERSION,
   createEnvelope,
   type FactStatus,
+  type RuleDetail,
+  type RuleScanResult,
 } from "@skillstudio/contracts";
 
 test("exports the M0 contract schema version", () => {
@@ -20,4 +22,46 @@ test("creates a versioned API envelope", () => {
     requestId: "req-1",
     data: { status: "ok" },
   });
+});
+
+test("models summaries separately from rule content details", () => {
+  const detail: RuleDetail = {
+    schemaVersion: CONTRACT_SCHEMA_VERSION,
+    id: "rule-1",
+    rootId: "root-1",
+    relativePath: ".codex/SKILL.md",
+    fileName: "SKILL.md",
+    format: "skill",
+    title: "Workspace skill",
+    summary: "Instructions for this workspace.",
+    contentVersion: "sha256:abc123",
+    toolStatus: "known_path",
+    content: "# Workspace skill",
+  };
+
+  const scan: RuleScanResult = {
+    root: {
+      id: "root-1",
+      path: "C:/workspace",
+    },
+    rules: [
+      {
+        schemaVersion: detail.schemaVersion,
+        id: detail.id,
+        rootId: detail.rootId,
+        relativePath: detail.relativePath,
+        fileName: detail.fileName,
+        format: detail.format,
+        title: detail.title,
+        summary: detail.summary,
+        contentVersion: detail.contentVersion,
+        toolStatus: detail.toolStatus,
+      },
+    ],
+    issues: [],
+  };
+
+  assert.equal(scan.rules[0].contentVersion, "sha256:abc123");
+  assert.equal("content" in scan.rules[0], false);
+  assert.equal(detail.content, "# Workspace skill");
 });
