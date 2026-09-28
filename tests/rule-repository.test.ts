@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { RuleRepository, RuleRepositoryError } from "../apps/connector/src/rules/repository.js";
+import { RuleRepository, RuleRepositoryError, supportsAtomicNoFollow } from "../apps/connector/src/rules/repository.js";
 
 async function temporaryRoot(t: test.TestContext): Promise<string> {
   const root = await mkdtemp(path.join(os.tmpdir(), "skillstudio-rules-"));
@@ -20,7 +20,14 @@ async function write(root: string, relativePath: string, content: string): Promi
   return target;
 }
 
+function skipWithoutAtomicNoFollow(t: test.TestContext): boolean {
+  if (supportsAtomicNoFollow) return false;
+  t.skip("this platform cannot atomically open a file without following links");
+  return true;
+}
+
 test("discovers all supported formats, including hidden and Chinese paths, but skips .git", async (t) => {
+  if (skipWithoutAtomicNoFollow(t)) return;
   const root = await temporaryRoot(t);
   await write(root, "project-a/AGENTS.md", "Coordinate the agents.\n");
   await write(root, "project-a/CLAUDE.md", "Claude instructions.\n");
@@ -41,6 +48,7 @@ test("discovers all supported formats, including hidden and Chinese paths, but s
 });
 
 test("uses stable path-derived IDs and retains same-name files in separate directories", async (t) => {
+  if (skipWithoutAtomicNoFollow(t)) return;
   const root = await temporaryRoot(t);
   await write(root, "first/AGENTS.md", "First guidance\n");
   await write(root, "second/AGENTS.md", "Second guidance\n");
@@ -62,6 +70,7 @@ test("uses stable path-derived IDs and retains same-name files in separate direc
 });
 
 test("skips symbolic links during scanning", async (t) => {
+  if (skipWithoutAtomicNoFollow(t)) return;
   const root = await temporaryRoot(t);
   const outside = await temporaryRoot(t);
   await write(root, "real/AGENTS.md", "Real rule\n");
@@ -82,33 +91,35 @@ test("skips symbolic links during scanning", async (t) => {
   assert.equal(scan.rules[0]?.relativePath, "real/AGENTS.md");
 });
 
-test("rechecks paths before reading so an outside replacement cannot be read", async (t) => {
+test("rejects a root-external symlink swapped in after validation and before secure open", async (t) => {
+  if (skipWithoutAtomicNoFollow(t)) return;
   const root = await temporaryRoot(t);
   const outside = await temporaryRoot(t);
   const insideFile = await write(root, "project/AGENTS.md", "Inside rule\n");
   const outsideFile = await write(outside, "AGENTS.md", "Outside rule\n");
-  const repository = new RuleRepository();
+  let replaceAtSecureOpen = false;
+  let replacementComplete = false;
+  const repository = new RuleRepository({
+    beforeSecureOpenForTests: async (filePath) => {
+      if (!replaceAtSecureOpen || replacementComplete || filePath !== insideFile) return;
+      await rm(insideFile);
+      await symlink(outsideFile, insideFile, "file");
+      replacementComplete = true;
+    },
+  });
   const scan = await repository.addRoot(root);
   const id = scan.rules[0]?.id;
   assert.ok(id);
-
-  await rm(insideFile);
-  try {
-    await symlink(outsideFile, insideFile, "file");
-  } catch (error: unknown) {
-    if ((error as NodeJS.ErrnoException).code === "EPERM") {
-      t.skip("symbolic links are unavailable");
-      return;
-    }
-    else throw error;
-  }
+  replaceAtSecureOpen = true;
 
   await assert.rejects(repository.getRule(id), (error: unknown) =>
     error instanceof RuleRepositoryError && error.code === "PATH_OUTSIDE_ROOT",
   );
+  assert.equal(replacementComplete, true);
 });
 
 test("reads fresh content and version after an external file change", async (t) => {
+  if (skipWithoutAtomicNoFollow(t)) return;
   const root = await temporaryRoot(t);
   const file = await write(root, "project/CLAUDE.md", "Original content\n");
   const repository = new RuleRepository();
@@ -126,6 +137,7 @@ test("reads fresh content and version after an external file change", async (t) 
 });
 
 test("searches title, summary, and relative path without exposing content", async (t) => {
+  if (skipWithoutAtomicNoFollow(t)) return;
   const root = await temporaryRoot(t);
   await write(root, "title/SKILL.md", "---\nname: Review playbook\ndescription: Keep changes narrow.\n---\nsecret title needle\n");
   await write(root, "summary/AGENTS.md", "Summary needle\nOther content\n");
@@ -138,4 +150,18 @@ test("searches title, summary, and relative path without exposing content", asyn
   assert.deepEqual(repository.listRules({ query: "path-needle" }).map((rule) => rule.relativePath), ["path-needle/CLAUDE.md"]);
   assert.deepEqual(repository.listRules({ query: "secret title needle" }), []);
   assert.ok(repository.listRules({}) .every((rule) => !("content" in rule)));
+});
+
+test("rejects discovery instead of following files when atomic no-follow is unavailable", async (t) => {
+  if (supportsAtomicNoFollow) {
+    t.skip("this assertion is specific to platforms without atomic no-follow");
+    return;
+  }
+  const root = await temporaryRoot(t);
+  await write(root, "project/AGENTS.md", "Never read on an unsafe platform\n");
+
+  const scan = await new RuleRepository().addRoot(root);
+
+  assert.deepEqual(scan.rules, []);
+  assert.ok(scan.issues.some((item) => item.code === "UNREADABLE_FILE"));
 });

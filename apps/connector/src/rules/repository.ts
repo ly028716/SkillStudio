@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
 import { lstat, open, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 
@@ -19,13 +20,21 @@ interface RootState {
 
 export class RuleRepositoryError extends Error {
   constructor(
-    readonly code: "INVALID_REQUEST" | "ROOT_UNAVAILABLE" | "PATH_OUTSIDE_ROOT" | "NOT_FOUND" | "LIMIT_EXCEEDED",
+    readonly code: "INVALID_REQUEST" | "ROOT_UNAVAILABLE" | "PATH_OUTSIDE_ROOT" | "NOT_FOUND" | "LIMIT_EXCEEDED" | "UNSUPPORTED_PLATFORM",
     message: string,
   ) {
     super(message);
     this.name = "RuleRepositoryError";
   }
 }
+
+export interface RuleRepositoryOptions {
+  /** Test seam that runs after path validation and immediately before secure open. */
+  beforeSecureOpenForTests?: (filePath: string) => void | Promise<void>;
+}
+
+/** O_NOFOLLOW is not atomically enforced by the Windows Node runtime. */
+export const supportsAtomicNoFollow = process.platform !== "win32" && typeof constants.O_NOFOLLOW === "number";
 
 function isWithinRoot(root: string, candidate: string): boolean {
   const relative = path.relative(root, candidate);
@@ -53,12 +62,64 @@ function issue(code: string, message: string, relativePath?: string): RuleScanIs
   };
 }
 
-async function readRuleContent(filePath: string): Promise<string> {
-  const handle = await open(filePath, "r");
+function sameFileIdentity(first: { dev: number; ino: number }, second: { dev: number; ino: number }): boolean {
+  return first.dev === second.dev && first.ino === second.ino;
+}
+
+/**
+ * Opens one exact pathname without following its final link, then verifies that
+ * the descriptor is the same regular file that was validated under the root.
+ * Once the descriptor is verified, later pathname swaps cannot alter its bytes.
+ */
+async function readRuleContent(root: string, filePath: string, beforeOpen?: RuleRepositoryOptions["beforeSecureOpenForTests"]): Promise<{ content: string; canonicalFile: string }> {
+  if (!supportsAtomicNoFollow) {
+    throw new RuleRepositoryError("UNSUPPORTED_PLATFORM", "当前平台无法原子地拒绝符号链接，已拒绝读取规则文件。");
+  }
+
+  let initialStat: Awaited<ReturnType<typeof lstat>>;
+  let initialCanonicalFile: string;
   try {
-    const fileStat = await handle.stat();
-    if (!fileStat.isFile()) throw new Error("Rule path is not a regular file.");
-    if (fileStat.size > MAX_RULE_BYTES) {
+    initialStat = await lstat(filePath);
+    initialCanonicalFile = await realpath(filePath);
+  } catch {
+    throw new RuleRepositoryError("PATH_OUTSIDE_ROOT", "规则文件已移动或无法安全验证。");
+  }
+  if (!initialStat.isFile() || initialStat.isSymbolicLink() || !isWithinRoot(root, initialCanonicalFile)) {
+    throw new RuleRepositoryError("PATH_OUTSIDE_ROOT", "规则文件不在授权目录内。");
+  }
+  if (initialStat.size > MAX_RULE_BYTES) throw new RuleRepositoryError("LIMIT_EXCEEDED", "规则文件超过 1 MiB。");
+
+  await beforeOpen?.(filePath);
+
+  let handle;
+  try {
+    handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (error: unknown) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ELOOP") throw new RuleRepositoryError("PATH_OUTSIDE_ROOT", "规则文件在打开时变为符号链接。");
+    throw error;
+  }
+  try {
+    const descriptorStat = await handle.stat();
+    let currentCanonicalFile: string;
+    let currentPathStat: Awaited<ReturnType<typeof lstat>>;
+    try {
+      currentCanonicalFile = await realpath(filePath);
+      currentPathStat = await lstat(filePath);
+    } catch {
+      throw new RuleRepositoryError("PATH_OUTSIDE_ROOT", "规则文件在打开后发生替换。");
+    }
+    if (
+      !descriptorStat.isFile() ||
+      !currentPathStat.isFile() ||
+      currentPathStat.isSymbolicLink() ||
+      !isWithinRoot(root, currentCanonicalFile) ||
+      !sameFileIdentity(initialStat, descriptorStat) ||
+      !sameFileIdentity(descriptorStat, currentPathStat)
+    ) {
+      throw new RuleRepositoryError("PATH_OUTSIDE_ROOT", "规则文件在安全读取期间发生替换。");
+    }
+    if (descriptorStat.size > MAX_RULE_BYTES) {
       throw new RuleRepositoryError("LIMIT_EXCEEDED", "规则文件超过 1 MiB。");
     }
 
@@ -72,7 +133,10 @@ async function readRuleContent(filePath: string): Promise<string> {
     if (bytesRead > MAX_RULE_BYTES) {
       throw new RuleRepositoryError("LIMIT_EXCEEDED", "规则文件超过 1 MiB。");
     }
-    return new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, bytesRead));
+    return {
+      content: new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, bytesRead)),
+      canonicalFile: initialCanonicalFile,
+    };
   } finally {
     await handle.close();
   }
@@ -81,6 +145,8 @@ async function readRuleContent(filePath: string): Promise<string> {
 /** Read-only index for the first three supported local rule document formats. */
 export class RuleRepository {
   private readonly roots = new Map<string, RootState>();
+
+  constructor(private readonly options: RuleRepositoryOptions = {}) {}
 
   listRoots(): RuleRoot[] {
     return [...this.roots.values()].map(({ root }) => ({ ...root }));
@@ -187,19 +253,8 @@ export class RuleRepository {
         if (format === null) continue;
         const relativePath = normalizedRelativePath(state.root.path, entryPath);
         try {
-          const fileStat = await lstat(entryPath);
-          const canonicalFile = await realpath(entryPath);
-          if (!fileStat.isFile() || fileStat.isSymbolicLink() || !isWithinRoot(state.root.path, canonicalFile)) {
-            issues.push(issue("PATH_OUTSIDE_ROOT", "文件不在授权目录内，已跳过。", relativePath));
-            continue;
-          }
-          if (fileStat.size > MAX_RULE_BYTES) {
-            issues.push(issue("LIMIT_EXCEEDED", "规则文件超过 1 MiB，已跳过。", relativePath));
-            continue;
-          }
-
-          const content = await readRuleContent(canonicalFile);
-          const metadata = summarizeRuleContent(format, content, path.basename(path.dirname(canonicalFile)));
+          const read = await readRuleContent(state.root.path, entryPath, this.options.beforeSecureOpenForTests);
+          const metadata = summarizeRuleContent(format, read.content, path.basename(path.dirname(read.canonicalFile)));
           const id = ruleId(state.root.path, relativePath);
           rules.set(id, {
             schemaVersion: CONTRACT_SCHEMA_VERSION,
@@ -210,7 +265,7 @@ export class RuleRepository {
             format,
             title: metadata.title,
             summary: metadata.summary,
-            contentVersion: contentVersion(content),
+            contentVersion: contentVersion(read.content),
             toolStatus: getRuleToolStatus(format),
           });
         } catch {
@@ -247,36 +302,22 @@ export class RuleRepository {
       const filePath = path.join(state.root.path, ...rule.relativePath.split("/"));
       try {
         const currentRoot = await realpath(state.root.path);
-        const fileStat = await lstat(filePath);
-        const canonicalFile = await realpath(filePath);
-        const canonicalFileStat = await lstat(canonicalFile);
-        if (
-          currentRoot !== state.root.path ||
-          !fileStat.isFile() ||
-          fileStat.isSymbolicLink() ||
-          !canonicalFileStat.isFile() ||
-          canonicalFileStat.isSymbolicLink() ||
-          !isWithinRoot(state.root.path, canonicalFile)
-        ) {
+        if (currentRoot !== state.root.path) {
           throw new RuleRepositoryError("PATH_OUTSIDE_ROOT", "规则文件已移动到授权目录之外。");
         }
-        if (fileStat.size > MAX_RULE_BYTES) {
-          throw new RuleRepositoryError("LIMIT_EXCEEDED", "规则文件超过 1 MiB。");
-        }
-
-        const content = await readRuleContent(canonicalFile);
-        const format = classifyRuleFile(path.basename(canonicalFile));
+        const read = await readRuleContent(state.root.path, filePath, this.options.beforeSecureOpenForTests);
+        const format = classifyRuleFile(path.basename(read.canonicalFile));
         if (format === null) throw new RuleRepositoryError("NOT_FOUND", "规则文件格式已不受支持，请重新扫描目录。");
-        const metadata = summarizeRuleContent(format, content, path.basename(path.dirname(canonicalFile)));
+        const metadata = summarizeRuleContent(format, read.content, path.basename(path.dirname(read.canonicalFile)));
         return {
           ...rule,
-          fileName: path.basename(canonicalFile) as RuleDetail["fileName"],
+          fileName: path.basename(read.canonicalFile) as RuleDetail["fileName"],
           format,
           title: metadata.title,
           summary: metadata.summary,
-          contentVersion: contentVersion(content),
+          contentVersion: contentVersion(read.content),
           toolStatus: getRuleToolStatus(format),
-          content,
+          content: read.content,
         };
       } catch (error) {
         if (error instanceof RuleRepositoryError) throw error;
