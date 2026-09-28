@@ -7,6 +7,7 @@ import test from "node:test";
 import { type HarnessReport, type RuleDetail, type RuleSummary } from "@skillstudio/contracts";
 import { createConnectorServer } from "../apps/connector/src/http/server.js";
 import { RuleRepository } from "../apps/connector/src/rules/repository.js";
+import { RuleSessionStore } from "../apps/connector/src/auth/sessions.js";
 
 const reports: HarnessReport[] = ["codex", "hermes", "deepseek"].map((kind) => ({
   schemaVersion: "2026-09-10",
@@ -216,6 +217,48 @@ test("rejects unknown or repeated rule query parameters and malformed rule ids",
         requestId: "request-123",
       });
     }, { rules, isRuleSessionAuthorized: () => true });
+  });
+});
+
+test("expires unused bootstrap credentials after sixty seconds using an injected monotonic clock", () => {
+  let now = 0;
+  const sessions = new RuleSessionStore("bootstrap-123", { now: () => now });
+  const request = { headers: { authorization: "Bearer bootstrap-123" } } as never;
+
+  now = 59_999;
+  assert.equal(sessions.canBootstrap(request), true);
+  now = 60_000;
+  assert.equal(sessions.canBootstrap(request), false);
+});
+
+test("rolls back every bootstrap root when one root is invalid, leaving the credential retryable", async () => {
+  await withRuleRoot(async (root) => {
+    const connector = createConnectorServer({
+      port: 0,
+      requestId: () => "request-123",
+      bootstrapToken: "bootstrap-123",
+    });
+    const port = await connector.listen();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const request = (roots: string[]) => fetch(`${baseUrl}/api/bootstrap`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer bootstrap-123",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ roots }),
+    });
+    try {
+      const failed = await request([root, path.join(root, "missing")]);
+      assert.equal(failed.status, 400);
+
+      const retry = await request([root]);
+      assert.equal(retry.status, 201);
+      const body = await retry.json() as { data: { roots: unknown[] } };
+      assert.equal(body.data.roots.length, 1);
+    } finally {
+      await connector.close();
+    }
   });
 });
 

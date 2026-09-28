@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { tmpdir } from "node:os";
 import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -6,6 +9,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { CapabilityFact, HarnessReport, RuleDetail, RuleSummary } from "@skillstudio/contracts";
 import * as client from "../apps/web/src/api/client.js";
 import * as statusScreen from "../apps/web/src/App.js";
+import { createConnectorServer } from "../apps/connector/src/http/server.js";
 
 const checkedAt = "2026-09-10T12:00:00.000Z";
 
@@ -236,6 +240,31 @@ test("rejects unknown rule enums, malformed envelopes, and unauthorized rules re
     getRules(async () => response({ code: "UNAUTHORIZED" }, false), "http://127.0.0.1:4317"),
     assertUnavailable,
   );
+});
+
+test("bootstraps the web API client, retains its Bearer session only in memory, and reads the authorized root", async () => {
+  const create = (client as Record<string, unknown>).createConnectorSessionClient;
+  assert.equal(typeof create, "function", "expected a session-aware Connector client factory");
+
+  const root = await mkdtemp(path.join(tmpdir(), "skillstudio-web-bootstrap-"));
+  await writeFile(path.join(root, "AGENTS.md"), "# Web bootstrap\n\nUse the session.", "utf8");
+  const connector = createConnectorServer({ port: 0, bootstrapToken: "bootstrap-123" });
+  const port = await connector.listen();
+  try {
+    const api = (create as (fetcher: typeof fetch, baseUrl: string) => {
+      bootstrap(bootstrapToken: string, roots: string[]): Promise<unknown>;
+      getRules(): Promise<RuleSummary[]>;
+    })(fetch, `http://127.0.0.1:${port}`);
+
+    await assert.rejects(api.getRules(), assertUnavailable);
+    await api.bootstrap("bootstrap-123", [root]);
+    const listed = await api.getRules();
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0]?.fileName, "AGENTS.md");
+  } finally {
+    await connector.close();
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("renders evidence-backed Hermes and DeepSeek capability headlines", () => {

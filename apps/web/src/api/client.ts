@@ -5,6 +5,7 @@ import {
   type HarnessReport,
   type RuleDetail,
   type RuleFormat,
+  type RuleRoot,
   type RuleSummary,
 } from "@skillstudio/contracts";
 
@@ -88,6 +89,13 @@ function isRuleDetail(value: unknown): value is RuleDetail {
   return isRuleSummary(summary);
 }
 
+function isRuleRoot(value: unknown): value is RuleRoot {
+  return isRecord(value)
+    && value.schemaVersion === CONTRACT_SCHEMA_VERSION
+    && typeof value.id === "string"
+    && typeof value.path === "string";
+}
+
 function isEnvelope(value: unknown): value is ApiEnvelope<unknown> {
   return isRecord(value)
     && value.schemaVersion === CONTRACT_SCHEMA_VERSION
@@ -154,10 +162,13 @@ export interface GetRulesOptions {
   format?: RuleFormat;
 }
 
-async function getRuleData<T>(fetchImpl: typeof fetch, baseUrl: string, path: string, validator: (value: unknown) => value is T): Promise<T> {
+async function getRuleData<T>(fetchImpl: typeof fetch, baseUrl: string, path: string, validator: (value: unknown) => value is T, sessionToken?: string): Promise<T> {
   try {
     const response = await fetchImpl(`${resolveConnectorBaseUrl(baseUrl)}${path}`, {
-      headers: { Accept: "application/json" },
+      headers: {
+        Accept: "application/json",
+        ...(sessionToken === undefined ? {} : { Authorization: `Bearer ${sessionToken}` }),
+      },
     });
     if (!response.ok) throw new ConnectorUnavailableError();
     const envelope: unknown = await response.json();
@@ -179,4 +190,53 @@ export function getRules(fetchImpl: typeof fetch, baseUrl: string, options: GetR
 
 export function getRule(fetchImpl: typeof fetch, baseUrl: string, id: string): Promise<RuleDetail> {
   return getRuleData(fetchImpl, baseUrl, `/api/rules/${encodeURIComponent(id)}`, isRuleDetail);
+}
+
+export interface ConnectorSessionClient {
+  bootstrap(bootstrapToken: string, roots: string[]): Promise<RuleRoot[]>;
+  getRules(options?: GetRulesOptions): Promise<RuleSummary[]>;
+  getRule(id: string): Promise<RuleDetail>;
+}
+
+function rulePath(options: GetRulesOptions = {}): string {
+  const searchParams = new URLSearchParams();
+  if (options.q !== undefined) searchParams.set("q", options.q);
+  if (options.format !== undefined) searchParams.set("format", options.format);
+  return searchParams.size === 0 ? "/api/rules" : `/api/rules?${searchParams.toString()}`;
+}
+
+export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: string): ConnectorSessionClient {
+  let sessionToken: string | undefined;
+
+  return {
+    async bootstrap(bootstrapToken, roots) {
+      try {
+        const response = await fetchImpl(`${resolveConnectorBaseUrl(baseUrl)}/api/bootstrap`, {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            Authorization: `Bearer ${bootstrapToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ roots }),
+        });
+        if (!response.ok) throw new ConnectorUnavailableError();
+        const envelope: unknown = await response.json();
+        if (!isEnvelope(envelope) || !isRecord(envelope.data) || typeof envelope.data.sessionToken !== "string" || !Array.isArray(envelope.data.roots) || !envelope.data.roots.every(isRuleRoot)) {
+          throw new ConnectorUnavailableError();
+        }
+        sessionToken = envelope.data.sessionToken;
+        return envelope.data.roots;
+      } catch (error) {
+        if (error instanceof ConnectorUnavailableError) throw error;
+        throw new ConnectorUnavailableError();
+      }
+    },
+    getRules(options = {}) {
+      return getRuleData(fetchImpl, baseUrl, rulePath(options), (value): value is RuleSummary[] => Array.isArray(value) && value.every(isRuleSummary), sessionToken);
+    },
+    getRule(id) {
+      return getRuleData(fetchImpl, baseUrl, `/api/rules/${encodeURIComponent(id)}`, isRuleDetail, sessionToken);
+    },
+  };
 }

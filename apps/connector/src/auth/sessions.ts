@@ -18,8 +18,16 @@ function matches(left: string, right: string): boolean {
 export class RuleSessionStore {
   private readonly sessions = new Set<string>();
   private bootstrapUsed = false;
+  private readonly issuedAt: number;
+  private readonly now: () => number;
 
-  constructor(private readonly bootstrapToken: string | undefined) {}
+  constructor(
+    private readonly bootstrapToken: string | undefined,
+    options: { now?: () => number } = {},
+  ) {
+    this.now = options.now ?? Date.now;
+    this.issuedAt = this.now();
+  }
 
   isAuthorized(request: IncomingMessage): boolean {
     const token = bearerToken(request);
@@ -31,6 +39,7 @@ export class RuleSessionStore {
     return !this.bootstrapUsed
       && this.bootstrapToken !== undefined
       && token !== null
+      && this.now() - this.issuedAt < 60_000
       && matches(token, this.bootstrapToken);
   }
 

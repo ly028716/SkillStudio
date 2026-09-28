@@ -93,6 +93,22 @@ async function readJsonBody(request: IncomingMessage): Promise<unknown> {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
+async function addBootstrapRoots(rules: RuleRepository, paths: string[]) {
+  const existingRootIds = new Set(rules.listRoots().map((root) => root.id));
+  try {
+    const scans = [];
+    for (const path of paths) scans.push(await rules.addRoot(path));
+    return scans;
+  } catch (error) {
+    await Promise.allSettled(
+      rules.listRoots()
+        .filter((root) => !existingRootIds.has(root.id))
+        .map((root) => rules.removeRoot(root.id)),
+    );
+    throw error;
+  }
+}
+
 export function createConnectorServer(options: ConnectorServerOptions): ConnectorServer {
   const requestId = options.requestId ?? randomUUID;
   const harnesses = options.harnesses ?? createHarnessesService({
@@ -117,7 +133,7 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
           writeJson(response, 400, invalidRuleQuery(id));
           return;
         }
-        const scans = await Promise.all(body.roots.map((root) => rules.addRoot(root)));
+        const scans = await addBootstrapRoots(rules, body.roots);
         const sessionToken = sessions.issueSession(request);
         if (sessionToken === null) {
           writeJson(response, 401, unauthorized(id));
