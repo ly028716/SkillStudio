@@ -3,7 +3,7 @@ import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import type { CapabilityFact, HarnessReport } from "@skillstudio/contracts";
+import type { CapabilityFact, HarnessReport, RuleDetail, RuleSummary } from "@skillstudio/contracts";
 import * as client from "../apps/web/src/api/client.js";
 import * as statusScreen from "../apps/web/src/App.js";
 
@@ -60,6 +60,20 @@ const reports: HarnessReport[] = [
   },
 ];
 
+const rules: RuleSummary[] = [{
+  schemaVersion: "2026-09-10",
+  id: "rule-123",
+  rootId: "root-123",
+  relativePath: "AGENTS.md",
+  fileName: "AGENTS.md",
+  format: "agents",
+  title: "Review rules",
+  summary: "Use review checklists.",
+  contentVersion: "content-123",
+  toolStatus: "generic",
+}];
+const rule: RuleDetail = { ...rules[0]!, content: "# Review rules\n\nUse review checklists." };
+
 function response(body: unknown, ok = true): Response {
   return {
     ok,
@@ -69,6 +83,18 @@ function response(body: unknown, ok = true): Response {
 
 function getHarnessReports(fetchImpl: typeof fetch, baseUrl: string): Promise<HarnessReport[]> {
   return client.getHarnessReports(fetchImpl, baseUrl);
+}
+
+function getRules(fetchImpl: typeof fetch, baseUrl: string, query?: { q?: string; format?: "skill" | "claude" | "agents" }): Promise<RuleSummary[]> {
+  const get = (client as Record<string, unknown>).getRules;
+  assert.equal(typeof get, "function", "expected getRules to be exported");
+  return (get as (fetcher: typeof fetch, url: string, options?: typeof query) => Promise<RuleSummary[]>)(fetchImpl, baseUrl, query);
+}
+
+function getRule(fetchImpl: typeof fetch, baseUrl: string, id: string): Promise<RuleDetail> {
+  const get = (client as Record<string, unknown>).getRule;
+  assert.equal(typeof get, "function", "expected getRule to be exported");
+  return (get as (fetcher: typeof fetch, url: string, ruleId: string) => Promise<RuleDetail>)(fetchImpl, baseUrl, id);
 }
 
 function assertUnavailable(error: unknown): boolean {
@@ -170,6 +196,46 @@ test("does not send a request when a Connector base URL is outside loopback", as
   );
 
   assert.equal(requested, false);
+});
+
+test("returns rule summaries and encodes optional filters", async () => {
+  let request: { url: string; init: RequestInit | undefined } | undefined;
+  const result = await getRules(async (input, init) => {
+    request = { url: String(input), init };
+    return response({ schemaVersion: "2026-09-10", requestId: "request-123", data: rules });
+  }, "http://127.0.0.1:4317", { q: "review plan", format: "agents" });
+
+  assert.deepEqual(result, rules);
+  assert.deepEqual(request, {
+    url: "http://127.0.0.1:4317/api/rules?q=review+plan&format=agents",
+    init: { headers: { Accept: "application/json" } },
+  });
+});
+
+test("returns a complete rule detail", async () => {
+  const result = await getRule(async () => response({
+    schemaVersion: "2026-09-10",
+    requestId: "request-123",
+    data: rule,
+  }), "http://127.0.0.1:4317", rule.id);
+
+  assert.deepEqual(result, rule);
+});
+
+test("rejects unknown rule enums, malformed envelopes, and unauthorized rules responses", async () => {
+  const invalidResponses = [
+    { schemaVersion: "2026-09-10", requestId: "request-123", data: [{ ...rules[0]!, format: "other" }] },
+    { schemaVersion: "wrong", requestId: "request-123", data: rules },
+    { schemaVersion: "2026-09-10", requestId: "request-123", data: [{ ...rule, content: 42 }] },
+  ];
+
+  for (const body of invalidResponses) {
+    await assert.rejects(getRules(async () => response(body), "http://127.0.0.1:4317"), assertUnavailable);
+  }
+  await assert.rejects(
+    getRules(async () => response({ code: "UNAUTHORIZED" }, false), "http://127.0.0.1:4317"),
+    assertUnavailable,
+  );
 });
 
 test("renders evidence-backed Hermes and DeepSeek capability headlines", () => {

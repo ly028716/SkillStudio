@@ -1,13 +1,14 @@
-import { createServer, type Server } from "node:http";
+import { createServer, type IncomingMessage, type Server } from "node:http";
 import { randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
 
-import { createEnvelope, type HarnessReport } from "@skillstudio/contracts";
+import { createEnvelope, type HarnessReport, type RuleFormat } from "@skillstudio/contracts";
 
 import {
   createHarnessesService,
   type HarnessesService,
 } from "../harnesses/service.js";
+import { RuleRepository, RuleRepositoryError } from "../rules/repository.js";
 
 const LOOPBACK_ADDRESS = "127.0.0.1";
 const JSON_HEADERS = {
@@ -21,6 +22,8 @@ interface ConnectorServerOptions {
   requestId?: () => string;
   discoverHarnesses?: () => Promise<HarnessReport[]>;
   harnesses?: HarnessesService;
+  rules?: RuleRepository;
+  isRuleSessionAuthorized?: (request: IncomingMessage) => boolean;
 }
 
 export interface ConnectorServer {
@@ -42,14 +45,36 @@ function notFound(requestId: string): { code: "NOT_FOUND"; message: string; requ
   };
 }
 
+function invalidRuleQuery(requestId: string): { code: "INVALID_REQUEST"; message: string; requestId: string } {
+  return { code: "INVALID_REQUEST", message: "The rule query is invalid.", requestId };
+}
+
+function unauthorized(requestId: string): { code: "UNAUTHORIZED"; message: string; requestId: string } {
+  return { code: "UNAUTHORIZED", message: "A paired session is required.", requestId };
+}
+
+function parseRuleQuery(searchParams: URLSearchParams): { query?: string; format?: RuleFormat } | null {
+  const query = searchParams.get("q");
+  const format = searchParams.get("format");
+  if (query !== null && query.length > 200) return null;
+  if (format !== null && format !== "skill" && format !== "claude" && format !== "agents") return null;
+  return {
+    ...(query === null ? {} : { query }),
+    ...(format === null ? {} : { format }),
+  };
+}
+
 export function createConnectorServer(options: ConnectorServerOptions): ConnectorServer {
   const requestId = options.requestId ?? randomUUID;
   const harnesses = options.harnesses ?? createHarnessesService({
     discoverHarnesses: options.discoverHarnesses ?? (async () => []),
   });
+  const rules = options.rules ?? new RuleRepository();
+  const isRuleSessionAuthorized = options.isRuleSessionAuthorized ?? (() => true);
   const server = createServer(async (request, response) => {
     const id = requestId();
-    const pathname = new URL(request.url ?? "/", `http://${LOOPBACK_ADDRESS}`).pathname;
+    const url = new URL(request.url ?? "/", `http://${LOOPBACK_ADDRESS}`);
+    const { pathname } = url;
 
     if (request.method !== "GET") {
       writeJson(response, 404, notFound(id));
@@ -68,6 +93,42 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
         writeJson(response, 500, {
           code: "INTERNAL",
           message: "The connector could not load harness status.",
+          requestId: id,
+        });
+      }
+      return;
+    }
+
+    if (pathname === "/api/rules") {
+      if (!isRuleSessionAuthorized(request)) {
+        writeJson(response, 401, unauthorized(id));
+        return;
+      }
+      const query = parseRuleQuery(url.searchParams);
+      if (query === null) {
+        writeJson(response, 400, invalidRuleQuery(id));
+        return;
+      }
+      writeJson(response, 200, createEnvelope(id, rules.listRules(query)));
+      return;
+    }
+
+    const ruleId = pathname.match(/^\/api\/rules\/([^/]+)$/)?.[1];
+    if (ruleId !== undefined) {
+      if (!isRuleSessionAuthorized(request)) {
+        writeJson(response, 401, unauthorized(id));
+        return;
+      }
+      try {
+        writeJson(response, 200, createEnvelope(id, await rules.getRule(decodeURIComponent(ruleId))));
+      } catch (error) {
+        if (error instanceof RuleRepositoryError && error.code === "NOT_FOUND") {
+          writeJson(response, 404, notFound(id));
+          return;
+        }
+        writeJson(response, 500, {
+          code: "INTERNAL",
+          message: "The connector could not load the rule.",
           requestId: id,
         });
       }

@@ -4,6 +4,7 @@ import type { HarnessDiscoveryPort } from "@skillstudio/contracts";
 import { createHarnessesService } from "./harnesses/service.js";
 import { createConnectorServer } from "./http/server.js";
 import { parseConnectorPort } from "./port.js";
+import { RuleRepository } from "./rules/repository.js";
 
 const nonExecutingDiscoveryPort: HarnessDiscoveryPort = {
   find: async () => null,
@@ -21,7 +22,7 @@ const harnesses = createHarnessesService({
     deepseekSourceCheckout: null,
   }),
 });
-const connector = createConnectorServer({ port, harnesses });
+const connector = createConnectorServer({ port, harnesses, rules: new RuleRepository() });
 
 void connector.listen().then((listeningPort) => {
   process.stdout.write(`SkillStudio connector listening on http://127.0.0.1:${listeningPort}\n`);
