@@ -26,6 +26,16 @@ test("summarizes BOM-prefixed Skill frontmatter without changing content", () =>
   assert.equal(content, "\uFEFF---\nname: Workspace skill\ndescription: Keeps reviews focused.\n---\n\n# Body\n");
 });
 
+test("falls back to directory and first body line for Skills without frontmatter", () => {
+  const content = "\n\n# Plain skill instructions\nKeep original content intact.\n";
+
+  assert.deepEqual(summarizeRuleContent("skill", content, "plain-skill"), {
+    title: "plain-skill",
+    summary: "# Plain skill instructions",
+  });
+  assert.equal(content, "\n\n# Plain skill instructions\nKeep original content intact.\n");
+});
+
 test("uses directory and first non-empty body line for Claude and Agents files", () => {
   const claudeContent = "\n\n# Claude guidance\nUse concise answers.\n";
   const agentsContent = "\n  Coordinate all agents.\n\nMore details.\n";
