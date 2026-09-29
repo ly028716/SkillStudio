@@ -47,6 +47,7 @@ test("blocks malformed or ambiguous Skill frontmatter", () => {
     "---\nname: [Review]\ndescription: Good\n---\nBody",
     "---\nname: Review\ndescription: |\n  Two lines\n---\nBody",
     "---\nname: Review\n---\nBody",
+    "---\nname: # comment\ndescription: Good\n---\nBody",
     '---\nname: "Review\\nInjected"\ndescription: Good\n---\nBody',
     "---\nname: '&alias'\ndescription: '   '\n---\nBody",
   ];

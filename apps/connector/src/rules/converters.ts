@@ -28,7 +28,7 @@ function parseScalar(raw: string): string | null {
     const parsed = value.slice(1, -1).replace(/''/g, "'");
     return validMetadata(parsed) ? parsed : null;
   }
-  if (/^[\[\]{},&*!|>'"%@`]/.test(value) || /:\s|\s#/.test(value) || /^(?:null|~|true|false|yes|no|on|off|[-+]?\d+(?:\.\d+)?)$/i.test(value)) return null;
+  if (/^[#\[\]{},&*!|>'"%@`]/.test(value) || /:\s|\s#/.test(value) || /^(?:null|~|true|false|yes|no|on|off|[-+]?\d+(?:\.\d+)?)$/i.test(value)) return null;
   return value;
 }
 
