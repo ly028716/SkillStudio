@@ -7,7 +7,8 @@
 1. [多工具个人规则工作台](superpowers/specs/2026-09-28-multitool-personal-rules-workbench.md)：当前 MVP 的目标用户、核心任务、工具适配器、转换与同步范围。
 2. [规则编辑与安全写入设计](superpowers/specs/2026-09-29-rule-editing-and-safe-write-design.md)：创建、显式保存、冲突恢复和文件系统边界。
 3. [规则安全写入实施计划](superpowers/plans/2026-09-29-rule-editing-and-safe-write.md)：契约、仓库、API、Web 与文档任务。
-4. [开发说明](development.md)：本地启动、会话配对和规则写入边界。
+4. [规则格式转换与确认同步设计](superpowers/specs/2026-09-29-rule-conversion-and-confirmed-sync-design.md)：转换映射、一次性预览、版本保护和同步记录。
+5. [开发说明](development.md)：本地启动、会话配对和规则写入边界。
 
 ## 历史规格与背景
 
