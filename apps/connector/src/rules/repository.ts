@@ -32,6 +32,23 @@ export class RuleRepositoryError extends Error {
 export interface RuleRepositoryOptions {
   /** Test seam that runs after path validation and immediately before secure open. */
   beforeSecureOpenForTests?: (filePath: string) => void | Promise<void>;
+  /** Test seam for a failed target replacement after the temporary file is durable. */
+  beforeSyncReplaceForTests?: (filePath: string) => void | Promise<void>;
+}
+
+export interface SyncTargetSnapshot {
+  relativePath: string;
+  absolutePath: string;
+  content: string | null;
+  contentVersion: string | null;
+}
+
+export interface WriteSyncTargetRequest {
+  rootId: string;
+  relativeDirectory: string;
+  format: RuleFormat;
+  content: string;
+  expectedVersion: string | null;
 }
 
 function isWithinRoot(root: string, candidate: string): boolean {
@@ -325,6 +342,154 @@ export class RuleRepository {
     throw new RuleRepositoryError("NOT_FOUND", "找不到该规则，请重新扫描目录。");
   }
 
+  async inspectSyncTarget(rootId: string, relativeDirectory: string, format: RuleFormat): Promise<SyncTargetSnapshot> {
+    if (format !== "skill" && format !== "claude" && format !== "agents") {
+      throw new RuleRepositoryError("INVALID_REQUEST", "规则格式无效。");
+    }
+    const state = this.roots.get(rootId);
+    if (state === undefined) throw new RuleRepositoryError("NOT_FOUND", "找不到该规则根目录。");
+
+    const segments = validateRelativeDirectory(relativeDirectory);
+    const root = await assertRootAvailable(state.root.path);
+    let directory = root;
+    let missingParent = false;
+    for (const segment of segments) {
+      directory = path.join(directory, segment);
+      if (missingParent) continue;
+      try {
+        await lstat(directory);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          missingParent = true;
+          continue;
+        }
+        throw new RuleRepositoryError("PATH_OUTSIDE_ROOT", "目标目录无法安全验证。");
+      }
+      await assertSafeDirectory(root, directory);
+    }
+
+    const absolutePath = path.join(directory, fileNameForFormat(format));
+    const relativePath = normalizedRelativePath(root, absolutePath);
+    if (missingParent) return { relativePath, absolutePath, content: null, contentVersion: null };
+    try {
+      await lstat(absolutePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return { relativePath, absolutePath, content: null, contentVersion: null };
+      }
+      throw new RuleRepositoryError("PATH_OUTSIDE_ROOT", "目标规则文件无法安全验证。");
+    }
+    const read = await readRuleContent(root, absolutePath, this.options.beforeSecureOpenForTests);
+    return { relativePath, absolutePath, content: read.content, contentVersion: contentVersion(read.content) };
+  }
+
+  async writeSyncTarget(request: WriteSyncTargetRequest): Promise<RuleDetail> {
+    validateContent(request.content);
+    if (request.format !== "skill" && request.format !== "claude" && request.format !== "agents") {
+      throw new RuleRepositoryError("INVALID_REQUEST", "规则格式无效。");
+    }
+    if (request.expectedVersion !== null && (
+      typeof request.expectedVersion !== "string" || request.expectedVersion.length === 0 || request.expectedVersion.length > 200
+    )) {
+      throw new RuleRepositoryError("INVALID_REQUEST", "规则版本无效。");
+    }
+    const state = this.roots.get(request.rootId);
+    if (state === undefined) throw new RuleRepositoryError("NOT_FOUND", "找不到该规则根目录。");
+    const segments = validateRelativeDirectory(request.relativeDirectory);
+    const fileName = fileNameForFormat(request.format);
+    const filePath = path.join(state.root.path, ...segments, fileName);
+
+    return this.withWriteLock(filePath, async () => {
+      const root = await assertRootAvailable(state.root.path);
+      const initial = await this.inspectSyncTarget(request.rootId, request.relativeDirectory, request.format);
+      if (initial.contentVersion !== request.expectedVersion) throw syncTargetConflict(initial);
+
+      let directory = root;
+      if (request.expectedVersion === null) {
+        for (const segment of segments) {
+          directory = path.join(directory, segment);
+          try {
+            await mkdir(directory);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+              throw new RuleRepositoryError("PATH_OUTSIDE_ROOT", "无法在授权目录内创建目标目录。");
+            }
+          }
+          await assertSafeDirectory(root, directory);
+        }
+      } else {
+        for (const segment of segments) {
+          directory = path.join(directory, segment);
+          await assertSafeDirectory(root, directory);
+        }
+      }
+      const latest = await this.inspectSyncTarget(request.rootId, request.relativeDirectory, request.format);
+      if (latest.contentVersion !== request.expectedVersion) throw syncTargetConflict(latest);
+
+      if (request.expectedVersion === null) {
+        let handle;
+        try {
+          handle = await open(filePath, "wx", 0o600);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+            throw new RuleRepositoryError("CONFLICT", "目标规则已创建，请重新预览。");
+          }
+          throw new RuleRepositoryError("PATH_OUTSIDE_ROOT", "无法在授权目录内创建规则文件。");
+        }
+        try {
+          await handle.writeFile(request.content, "utf8");
+          await handle.sync();
+        } catch {
+          await handle.close();
+          await unlink(filePath).catch(() => undefined);
+          throw new RuleRepositoryError("ROOT_UNAVAILABLE", "规则文件未能完整写入。");
+        }
+        await handle.close();
+      } else {
+        const tempPath = path.join(directory, `.skillstudio-${randomUUID()}.tmp`);
+        let tempCreated = false;
+        try {
+          const handle = await open(tempPath, "wx", 0o600);
+          tempCreated = true;
+          try {
+            await handle.writeFile(request.content, "utf8");
+            await handle.sync();
+          } finally {
+            await handle.close();
+          }
+
+          await assertRootAvailable(root);
+          let checkedParent = root;
+          for (const segment of segments) {
+            checkedParent = path.join(checkedParent, segment);
+            await assertSafeDirectory(root, checkedParent);
+          }
+          await this.options.beforeSyncReplaceForTests?.(filePath);
+          const beforeReplace = await this.inspectSyncTarget(request.rootId, request.relativeDirectory, request.format);
+          if (beforeReplace.contentVersion !== request.expectedVersion) throw syncTargetConflict(beforeReplace);
+          await rename(tempPath, filePath);
+          tempCreated = false;
+        } catch (error) {
+          if (tempCreated) await unlink(tempPath).catch(() => undefined);
+          if (error instanceof RuleRepositoryError) throw error;
+          throw new RuleRepositoryError("ROOT_UNAVAILABLE", "规则文件保存失败，原文件保持不变。");
+        }
+      }
+
+      await assertRootAvailable(root);
+      for (let index = 0, parent = root; index < segments.length; index += 1) {
+        parent = path.join(parent, segments[index]!);
+        await assertSafeDirectory(root, parent);
+      }
+      const saved = await readRuleContent(root, filePath, this.options.beforeSecureOpenForTests);
+      const relativePath = normalizedRelativePath(root, filePath);
+      const id = ruleId(root, relativePath);
+      const summary = summarize(request.rootId, id, relativePath, fileName, request.format, saved.content, path.dirname(saved.canonicalFile));
+      state.rules.set(id, summary);
+      return { ...summary, content: saved.content };
+    });
+  }
+
   async createRule(request: CreateRuleRequest): Promise<RuleDetail> {
     validateContent(request.content);
     if (request.format !== "skill" && request.format !== "claude" && request.format !== "agents") {
@@ -469,6 +634,12 @@ export class RuleRepository {
 function validateContent(content: unknown): asserts content is string {
   if (typeof content !== "string") throw new RuleRepositoryError("INVALID_REQUEST", "规则内容必须是文本。");
   if (Buffer.byteLength(content, "utf8") > MAX_RULE_BYTES) throw new RuleRepositoryError("LIMIT_EXCEEDED", "规则内容超过 1 MiB。");
+}
+
+function syncTargetConflict(snapshot: SyncTargetSnapshot): RuleRepositoryError {
+  return new RuleRepositoryError("CONFLICT", "目标规则已变化，请重新预览。", snapshot.contentVersion === null || snapshot.content === null
+    ? undefined
+    : { contentVersion: snapshot.contentVersion, content: snapshot.content });
 }
 
 function validateRelativeDirectory(value: unknown): string[] {

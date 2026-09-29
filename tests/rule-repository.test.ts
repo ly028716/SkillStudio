@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, symlink, writeFile, access, readFile, readdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -149,4 +149,186 @@ test("searches title, summary, and relative path without exposing content", asyn
   assert.deepEqual(repository.listRules({ query: "path-needle" }).map((rule) => rule.relativePath), ["path-needle/CLAUDE.md"]);
   assert.deepEqual(repository.listRules({ query: "secret title needle" }), []);
   assert.ok(repository.listRules({}) .every((rule) => !("content" in rule)));
+});
+
+test("inspecting a missing sync target does not create its directory", async (t) => {
+  const root = await temporaryRoot(t);
+  const repository = new RuleRepository();
+  const scan = await repository.addRoot(root);
+
+  const snapshot = await repository.inspectSyncTarget(scan.root.id, "new/nested", "agents");
+
+  assert.equal(snapshot.relativePath, "new/nested/AGENTS.md");
+  assert.equal(snapshot.absolutePath, path.join(root, "new", "nested", "AGENTS.md"));
+  assert.equal(snapshot.content, null);
+  assert.equal(snapshot.contentVersion, null);
+  await assert.rejects(access(path.join(root, "new")), { code: "ENOENT" });
+});
+
+test("inspecting an existing sync target reads its current content and version", async (t) => {
+  const root = await temporaryRoot(t);
+  const file = await write(root, "project/CLAUDE.md", "Current target\n");
+  const repository = new RuleRepository();
+  const scan = await repository.addRoot(root);
+
+  const snapshot = await repository.inspectSyncTarget(scan.root.id, "project", "claude");
+
+  assert.equal(snapshot.absolutePath, file);
+  assert.equal(snapshot.relativePath, "project/CLAUDE.md");
+  assert.equal(snapshot.content, "Current target\n");
+  assert.equal(snapshot.contentVersion, createHash("sha256").update("Current target\n").digest("hex"));
+});
+
+test("sync target with null version is created exclusively and indexed", async (t) => {
+  const root = await temporaryRoot(t);
+  const repository = new RuleRepository();
+  const scan = await repository.addRoot(root);
+
+  const saved = await repository.writeSyncTarget({
+    rootId: scan.root.id, relativeDirectory: "nested/中文", format: "agents", content: "New target\n", expectedVersion: null,
+  });
+
+  assert.equal(saved.relativePath, "nested/中文/AGENTS.md");
+  assert.equal(saved.content, "New target\n");
+  assert.equal(await readFile(path.join(root, "nested", "中文", "AGENTS.md"), "utf8"), saved.content);
+  assert.equal(repository.listRules({ rootId: scan.root.id })[0]?.id, saved.id);
+});
+
+test("sync target with matching version updates atomically and refreshes index", async (t) => {
+  const root = await temporaryRoot(t);
+  const file = await write(root, "project/AGENTS.md", "Old target\n");
+  const repository = new RuleRepository();
+  const scan = await repository.addRoot(root);
+  const before = await repository.inspectSyncTarget(scan.root.id, "project", "agents");
+  assert.ok(before.contentVersion);
+
+  const saved = await repository.writeSyncTarget({
+    rootId: scan.root.id, relativeDirectory: "project", format: "agents", content: "Updated target\n", expectedVersion: before.contentVersion,
+  });
+
+  assert.equal(await readFile(file, "utf8"), "Updated target\n");
+  assert.notEqual(saved.contentVersion, before.contentVersion);
+  assert.equal(repository.listRules({ rootId: scan.root.id })[0]?.contentVersion, saved.contentVersion);
+  assert.equal((await repository.getRule(saved.id)).content, "Updated target\n");
+});
+
+test("sync rejects an externally created, changed, or deleted target", async (t) => {
+  const root = await temporaryRoot(t);
+  const repository = new RuleRepository();
+  const scan = await repository.addRoot(root);
+  const target = path.join(root, "project", "AGENTS.md");
+
+  await write(root, "project/AGENTS.md", "Created externally\n");
+  await assert.rejects(repository.writeSyncTarget({
+    rootId: scan.root.id, relativeDirectory: "project", format: "agents", content: "New\n", expectedVersion: null,
+  }), (error: unknown) => error instanceof RuleRepositoryError && error.code === "CONFLICT");
+  assert.equal(await readFile(target, "utf8"), "Created externally\n");
+
+  const before = await repository.inspectSyncTarget(scan.root.id, "project", "agents");
+  assert.ok(before.contentVersion);
+  await writeFile(target, "Changed externally\n", "utf8");
+  await assert.rejects(repository.writeSyncTarget({
+    rootId: scan.root.id, relativeDirectory: "project", format: "agents", content: "New\n", expectedVersion: before.contentVersion,
+  }), (error: unknown) => error instanceof RuleRepositoryError && error.code === "CONFLICT");
+  assert.equal(await readFile(target, "utf8"), "Changed externally\n");
+
+  await rm(target);
+  await assert.rejects(repository.writeSyncTarget({
+    rootId: scan.root.id, relativeDirectory: "project", format: "agents", content: "New\n", expectedVersion: before.contentVersion,
+  }), (error: unknown) => error instanceof RuleRepositoryError && error.code === "CONFLICT");
+  await assert.rejects(access(target), { code: "ENOENT" });
+});
+
+test("sync target rejects unregistered roots, unsafe paths, and invalid formats", async (t) => {
+  const root = await temporaryRoot(t);
+  const repository = new RuleRepository();
+  const scan = await repository.addRoot(root);
+  await assert.rejects(repository.inspectSyncTarget("not-registered", ".", "agents"), (error: unknown) =>
+    error instanceof RuleRepositoryError && error.code === "NOT_FOUND");
+  for (const directory of ["../outside", "C:\\outside", "bad//segment", "bad./segment", "CON/segment"]) {
+    await assert.rejects(repository.inspectSyncTarget(scan.root.id, directory, "agents"), (error: unknown) =>
+      error instanceof RuleRepositoryError && error.code === "PATH_OUTSIDE_ROOT");
+    await assert.rejects(repository.writeSyncTarget({
+      rootId: scan.root.id, relativeDirectory: directory, format: "agents", content: "Nope", expectedVersion: null,
+    }), (error: unknown) => error instanceof RuleRepositoryError && error.code === "PATH_OUTSIDE_ROOT");
+  }
+  await assert.rejects(repository.inspectSyncTarget(scan.root.id, ".", "invalid" as "agents"), (error: unknown) =>
+    error instanceof RuleRepositoryError && error.code === "INVALID_REQUEST");
+});
+
+test("sync target rejects symbolic-link parents and files", async (t) => {
+  const root = await temporaryRoot(t);
+  const outside = await temporaryRoot(t);
+  const outsideFile = await write(outside, "AGENTS.md", "Outside\n");
+  try {
+    await symlink(outside, path.join(root, "linked-parent"), "dir");
+    await symlink(outsideFile, path.join(root, "AGENTS.md"), "file");
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code === "EPERM") { t.skip("symbolic links are unavailable"); return; }
+    throw error;
+  }
+  const repository = new RuleRepository();
+  const scan = await repository.addRoot(root);
+  for (const directory of ["linked-parent", "."]) {
+    await assert.rejects(repository.inspectSyncTarget(scan.root.id, directory, "agents"), (error: unknown) =>
+      error instanceof RuleRepositoryError && error.code === "PATH_OUTSIDE_ROOT");
+    await assert.rejects(repository.writeSyncTarget({
+      rootId: scan.root.id, relativeDirectory: directory, format: "agents", content: "Nope", expectedVersion: null,
+    }), (error: unknown) => error instanceof RuleRepositoryError && error.code === "PATH_OUTSIDE_ROOT");
+  }
+  assert.equal(await readFile(outsideFile, "utf8"), "Outside\n");
+});
+
+test("oversized sync output and replacement failure retain the previous target", async (t) => {
+  const root = await temporaryRoot(t);
+  const file = await write(root, "project/AGENTS.md", "Original\n");
+  const repository = new RuleRepository({ beforeSyncReplaceForTests: () => { throw new Error("replacement failed"); } });
+  const scan = await repository.addRoot(root);
+  const before = await repository.inspectSyncTarget(scan.root.id, "project", "agents");
+  assert.ok(before.contentVersion);
+
+  await assert.rejects(repository.writeSyncTarget({
+    rootId: scan.root.id, relativeDirectory: "project", format: "agents", content: "x".repeat(1024 * 1024 + 1), expectedVersion: before.contentVersion,
+  }), (error: unknown) => error instanceof RuleRepositoryError && error.code === "LIMIT_EXCEEDED");
+  await assert.rejects(repository.writeSyncTarget({
+    rootId: scan.root.id, relativeDirectory: "project", format: "agents", content: "Replacement\n", expectedVersion: before.contentVersion,
+  }), (error: unknown) => error instanceof RuleRepositoryError && error.code === "ROOT_UNAVAILABLE");
+  assert.equal(await readFile(file, "utf8"), "Original\n");
+  assert.deepEqual((await readdir(path.dirname(file))).sort(), ["AGENTS.md"]);
+});
+
+test("sync detects an external edit just before replacing the target", async (t) => {
+  const root = await temporaryRoot(t);
+  const file = await write(root, "project/AGENTS.md", "Previewed\n");
+  const repository = new RuleRepository({
+    beforeSyncReplaceForTests: async () => { await writeFile(file, "New external content\n", "utf8"); },
+  });
+  const scan = await repository.addRoot(root);
+  const before = await repository.inspectSyncTarget(scan.root.id, "project", "agents");
+  assert.ok(before.contentVersion);
+
+  await assert.rejects(repository.writeSyncTarget({
+    rootId: scan.root.id, relativeDirectory: "project", format: "agents", content: "Converted content\n", expectedVersion: before.contentVersion,
+  }), (error: unknown) => error instanceof RuleRepositoryError && error.code === "CONFLICT");
+  assert.equal(await readFile(file, "utf8"), "New external content\n");
+  assert.deepEqual((await readdir(path.dirname(file))).sort(), ["AGENTS.md"]);
+});
+
+test("sync writes remain compatible with normal rule creation and editing", async (t) => {
+  const root = await temporaryRoot(t);
+  const repository = new RuleRepository();
+  const scan = await repository.addRoot(root);
+  const created = await repository.createRule({
+    rootId: scan.root.id, relativeDirectory: "project", format: "agents", content: "Created in editor\n",
+  });
+
+  const synced = await repository.writeSyncTarget({
+    rootId: scan.root.id, relativeDirectory: "project", format: "agents", content: "Synced content\n", expectedVersion: created.contentVersion,
+  });
+  const edited = await repository.updateRule(synced.id, { content: "Edited afterward\n", baseVersion: synced.contentVersion });
+
+  assert.equal(created.id, synced.id);
+  assert.equal(edited.id, synced.id);
+  assert.equal((await repository.getRule(synced.id)).content, "Edited afterward\n");
+  assert.equal(repository.listRules({ rootId: scan.root.id })[0]?.contentVersion, edited.contentVersion);
 });
