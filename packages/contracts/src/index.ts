@@ -97,6 +97,69 @@ export interface RuleScanResult {
   issues: RuleScanIssue[];
 }
 
+export interface SkillMetadata {
+  name: string;
+  description: string;
+}
+
+export interface CreateSyncPreviewRequest {
+  sourceRuleId: string;
+  sourceVersion: string;
+  targetRootId: string;
+  targetDirectory: string;
+  targetFormat: RuleFormat;
+  skillMetadata?: SkillMetadata;
+}
+
+export interface ConversionWarning {
+  kind: "host_semantics" | "unmapped_field" | "blocking";
+  message: string;
+  field?: string;
+}
+
+export interface SyncSource {
+  id: string;
+  rootId: string;
+  path: string;
+  format: RuleFormat;
+  version: string;
+  title: string;
+}
+
+export interface SyncPreview {
+  schemaVersion: typeof CONTRACT_SCHEMA_VERSION;
+  previewId: string;
+  expiresAt: string;
+  source: SyncSource;
+  target: {
+    rootId: string;
+    directory: string;
+    relativePath: string;
+    absolutePath: string;
+    format: RuleFormat;
+    state: "missing" | "existing" | "unchanged";
+    contentVersion: string | null;
+    currentContent: string | null;
+  };
+  content: string;
+  warnings: ConversionWarning[];
+  canConfirm: boolean;
+}
+
+export interface SyncRecord {
+  id: string;
+  time: string;
+  source: SyncSource;
+  target: {
+    rootId: string;
+    relativePath: string;
+    format: RuleFormat;
+  };
+  status: "created" | "updated" | "unchanged" | "conflict" | "failed";
+  errorCode?: string;
+  reason?: string;
+}
+
 export type FactStatus =
   | "ready"
   | "blocked"

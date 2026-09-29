@@ -5,9 +5,36 @@ import {
   CONTRACT_SCHEMA_VERSION,
   createEnvelope,
   type FactStatus,
+  type CreateSyncPreviewRequest,
+  type SyncPreview,
+  type SyncRecord,
+  type ConversionWarning,
   type RuleDetail,
   type RuleScanResult,
 } from "@skillstudio/contracts";
+
+test("models sync previews and metadata-only records", () => {
+  const request: CreateSyncPreviewRequest = {
+    sourceRuleId: "source-1", sourceVersion: "sha256:source", targetRootId: "root-2",
+    targetDirectory: "rules", targetFormat: "skill",
+    skillMetadata: { name: "Review", description: "Review changes" },
+  };
+  const warning: ConversionWarning = { kind: "unmapped_field", field: "license", message: "Unmapped license" };
+  const preview: SyncPreview = {
+    schemaVersion: CONTRACT_SCHEMA_VERSION, previewId: "preview-1", expiresAt: "2026-09-29T00:05:00Z",
+    source: { id: request.sourceRuleId, rootId: "root-1", path: "AGENTS.md", format: "agents", version: request.sourceVersion, title: "Source" },
+    target: { rootId: request.targetRootId, directory: request.targetDirectory, relativePath: "rules/SKILL.md", absolutePath: "C:/rules/SKILL.md", format: "skill", state: "missing", contentVersion: null, currentContent: null },
+    content: "converted", warnings: [warning], canConfirm: true,
+  };
+  const record: SyncRecord = {
+    id: "record-1", time: "2026-09-29T00:00:00Z", source: preview.source,
+    target: { rootId: preview.target.rootId, relativePath: preview.target.relativePath, format: preview.target.format },
+    status: "created",
+  };
+  assert.equal(preview.target.state, "missing");
+  assert.equal(record.status, "created");
+  assert.equal("content" in record, false);
+});
 
 test("exports the M0 contract schema version", () => {
   assert.equal(CONTRACT_SCHEMA_VERSION, "2026-09-10");
