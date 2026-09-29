@@ -20,7 +20,7 @@ interface RootState {
 
 export class RuleRepositoryError extends Error {
   constructor(
-    readonly code: "INVALID_REQUEST" | "ROOT_UNAVAILABLE" | "PATH_OUTSIDE_ROOT" | "NOT_FOUND" | "LIMIT_EXCEEDED" | "ALREADY_EXISTS" | "CONFLICT",
+    readonly code: "INVALID_REQUEST" | "ROOT_UNAVAILABLE" | "PATH_OUTSIDE_ROOT" | "NOT_FOUND" | "LIMIT_EXCEEDED" | "ALREADY_EXISTS" | "CONFLICT" | "UNSUPPORTED_FILESYSTEM",
     message: string,
     readonly current?: RuleWriteConflict,
   ) {
@@ -34,7 +34,10 @@ export interface RuleRepositoryOptions {
   beforeSecureOpenForTests?: (filePath: string) => void | Promise<void>;
   /** Test seams around the final publish/replace operations. */
   beforeSyncPublishForTests?: (tempPath: string, filePath: string) => void | Promise<void>;
+  beforeSyncLinkForTests?: (tempPath: string, filePath: string) => void | Promise<void>;
   beforeSyncReplaceForTests?: (filePath: string) => void | Promise<void>;
+  publishSyncTargetForTests?: typeof link;
+  cleanupSyncTempForTests?: typeof unlink;
   replaceSyncTargetForTests?: typeof rename;
 }
 
@@ -455,18 +458,29 @@ export class RuleRepository {
         if (beforePublish.contentVersion !== request.expectedVersion) throw syncTargetConflict(beforePublish);
 
         if (request.expectedVersion === null) {
+          await this.options.beforeSyncLinkForTests?.(tempPath, filePath);
           try {
             // A hard link publishes the complete durable bytes only if the
             // destination name is still absent; rename would overwrite it.
-            await link(tempPath, filePath);
+            await (this.options.publishSyncTargetForTests ?? link)(tempPath, filePath);
           } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code === "EEXIST") {
               throw new RuleRepositoryError("CONFLICT", "目标规则已创建，请重新预览。");
+            }
+            if (code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "ENOSYS") {
+              throw new RuleRepositoryError("UNSUPPORTED_FILESYSTEM", "目标目录所在文件系统不支持硬链接；请改用支持硬链接的已授权规则根目录后重试。");
             }
             throw error;
           }
-          await unlink(tempPath);
+          // Publication has committed. A failed cleanup can leave a temporary
+          // hard link, but must not turn the committed result into a failure.
           tempCreated = false;
+          try {
+            await (this.options.cleanupSyncTempForTests ?? unlink)(tempPath);
+          } catch {
+            // The committed target is still safe to re-read and index below.
+          }
         } else {
           await (this.options.replaceSyncTargetForTests ?? rename)(tempPath, filePath);
           tempCreated = false;

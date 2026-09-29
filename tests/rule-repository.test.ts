@@ -324,16 +324,56 @@ test("new sync target is published only after complete temporary content is writ
 
 test("new sync target refuses a file created at the final publication boundary", async (t) => {
   const root = await temporaryRoot(t);
+  let reachedFinalLink = false;
   const repository = new RuleRepository({
-    beforeSyncPublishForTests: async (_tempPath, targetPath) => { await writeFile(targetPath, "External winner\n", "utf8"); },
+    beforeSyncLinkForTests: async (_tempPath, targetPath) => {
+      reachedFinalLink = true;
+      await writeFile(targetPath, "External winner\n", "utf8");
+    },
   });
   const scan = await repository.addRoot(root);
 
   await assert.rejects(repository.writeSyncTarget({
     rootId: scan.root.id, relativeDirectory: "project", format: "agents", content: "Would overwrite\n", expectedVersion: null,
   }), (error: unknown) => error instanceof RuleRepositoryError && error.code === "CONFLICT");
+  assert.equal(reachedFinalLink, true);
   assert.equal(await readFile(path.join(root, "project", "AGENTS.md"), "utf8"), "External winner\n");
   assert.deepEqual((await readdir(path.join(root, "project"))).sort(), ["AGENTS.md"]);
+});
+
+test("successful publication remains successful and indexed when temporary cleanup fails", async (t) => {
+  const root = await temporaryRoot(t);
+  let cleanupAttempted = false;
+  const repository = new RuleRepository({
+    cleanupSyncTempForTests: async () => { cleanupAttempted = true; throw new Error("unlink failed"); },
+  });
+  const scan = await repository.addRoot(root);
+
+  const saved = await repository.writeSyncTarget({
+    rootId: scan.root.id, relativeDirectory: "project", format: "agents", content: "Committed content\n", expectedVersion: null,
+  });
+
+  assert.equal(cleanupAttempted, true);
+  assert.equal(await readFile(path.join(root, "project", "AGENTS.md"), "utf8"), saved.content);
+  assert.equal(repository.listRules({ rootId: scan.root.id })[0]?.contentVersion, saved.contentVersion);
+  const entries = await readdir(path.join(root, "project"));
+  assert.equal(entries.length, 2);
+  assert.ok(entries.some((entry) => entry.startsWith(".skillstudio-") && entry.endsWith(".tmp")));
+});
+
+test("unsupported hard-link publication fails closed with an actionable error", async (t) => {
+  const root = await temporaryRoot(t);
+  const repository = new RuleRepository({
+    publishSyncTargetForTests: async () => { throw Object.assign(new Error("unsupported hard link"), { code: "ENOTSUP" }); },
+  });
+  const scan = await repository.addRoot(root);
+
+  await assert.rejects(repository.writeSyncTarget({
+    rootId: scan.root.id, relativeDirectory: "project", format: "agents", content: "Unpublished content\n", expectedVersion: null,
+  }), (error: unknown) => error instanceof RuleRepositoryError
+    && error.code === "UNSUPPORTED_FILESYSTEM"
+    && error.message.includes("支持硬链接"));
+  assert.deepEqual(await readdir(path.join(root, "project")), []);
 });
 
 test("sync detects an external edit just before replacing the target", async (t) => {
