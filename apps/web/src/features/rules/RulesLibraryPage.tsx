@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 
-import type { RuleDetail, RuleFormat, RuleSummary } from "@skillstudio/contracts";
-import type { ConnectorSessionClient } from "../../api/client.js";
+import type { CreateRuleRequest, RuleDetail, RuleFormat, RuleRoot, RuleSummary, RuleWriteConflict } from "@skillstudio/contracts";
+import { ConnectorUnavailableError, RuleWriteConflictError, RuleWriteRequestError, type ConnectorSessionClient } from "../../api/client.js";
 
 export interface RuleFilters { query: string; rootId: string; format: "all" | RuleFormat; }
 export type RuleDetailState = { status: "idle" | "loading" } | { status: "ready"; detail: RuleDetail } | { status: "error" };
@@ -36,6 +36,18 @@ export async function loadRuleDetail(api: ConnectorSessionClient, id: string): P
 }
 
 const formatLabel: Record<RuleFormat, string> = { skill: "SKILL.md", claude: "CLAUDE.md", agents: "AGENTS.md" };
+function ruleTemplate(format: RuleFormat): string {
+  if (format === "skill") return "---\nname: new-skill\ndescription: Describe this skill.\n---\n\n# Instructions\n\n";
+  if (format === "claude") return "# Project instructions\n\n";
+  return "# Agent instructions\n\n";
+}
+
+function targetPath(root: RuleRoot | undefined, relativeDirectory: string, format: RuleFormat): string {
+  if (root === undefined) return "";
+  const directory = relativeDirectory === "." ? "" : relativeDirectory.replace(/[\\/]+/g, "/").replace(/^\/+|\/+$/g, "");
+  return [root.path.replace(/[\\/]+$/g, ""), directory, formatLabel[format]].filter(Boolean).join(root.path.includes("\\") ? "\\" : "/");
+}
+
 export interface RulesLibraryPageProps { api: ConnectorSessionClient; }
 
 export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
@@ -49,6 +61,20 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detailState, setDetailState] = useState<RuleDetailState>({ status: "idle" });
   const [detailRequest, setDetailRequest] = useState(0);
+  const [roots, setRoots] = useState<RuleRoot[]>(() => api.getRoots());
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const [conflict, setConflict] = useState<RuleWriteConflict | null>(null);
+  const [copiedDraft, setCopiedDraft] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [createRootId, setCreateRootId] = useState("");
+  const [createDirectory, setCreateDirectory] = useState(".");
+  const [createFormat, setCreateFormat] = useState<RuleFormat>("agents");
+  const [createContent, setCreateContent] = useState(() => ruleTemplate("agents"));
+  const [createError, setCreateError] = useState("");
 
   useEffect(() => {
     let current = true;
@@ -61,7 +87,7 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
   useEffect(() => {
     let current = true;
     void restorePairedRules(api).then(
-      (restored) => { if (current) setRules(restored); },
+      (restored) => { if (current) { setRules(restored); setRoots(api.getRoots()); } },
       () => undefined,
     ).finally(() => { if (current) setRestoringSession(false); });
     return () => { current = false; };
@@ -74,16 +100,107 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
     const roots = rootInput.split(/[\r\n,;]/).map((root) => root.trim()).filter(Boolean);
     if (bootstrapToken.trim() === "" || roots.length === 0) { setPairingError(true); return; }
     setPairing(true); setPairingError(false); setRules(null); setSelectedId(null);
-    try { setRules(await pairAndLoadRules(api, bootstrapToken, roots)); } catch { setPairingError(true); } finally { setPairing(false); }
+    try { setRules(await pairAndLoadRules(api, bootstrapToken, roots)); setRoots(api.getRoots()); setBootstrapToken(""); } catch { setPairingError(true); } finally { setPairing(false); }
+  }
+
+  function selectRule(id: string) {
+    if (id === selectedId) return;
+    if (editing && detailState.status === "ready" && draft !== detailState.detail.content
+      && !window.confirm("当前有未保存的草稿。切换规则会丢弃草稿，仍要继续吗？")) return;
+    setSelectedId(id);
+    setEditing(false);
+    setConflict(null);
+    setSaveError("");
+    setCopiedDraft(false);
+  }
+
+  function beginEdit(detail: RuleDetail) {
+    setDraft(detail.content);
+    setSaveError("");
+    setConflict(null);
+    setEditing(true);
+  }
+
+  async function saveDraft(detail: RuleDetail) {
+    if (draft === detail.content || saving) return;
+    setSaving(true);
+    setSaveError("");
+    setConflict(null);
+    try {
+      const saved = await api.updateRule(detail.id, { content: draft, baseVersion: detail.contentVersion });
+      setDetailState({ status: "ready", detail: saved });
+      setDraft(saved.content);
+      const { content: _content, ...summary } = saved;
+      setRules((current) => current?.map((rule) => rule.id === saved.id ? summary : rule) ?? null);
+      setEditing(false);
+    } catch (error) {
+      if (error instanceof RuleWriteConflictError) setConflict(error.current);
+      else setSaveError(error instanceof RuleWriteRequestError ? `${error.message} 草稿仍保留。` : error instanceof ConnectorUnavailableError ? "保存失败，草稿仍保留在此页面。请确认连接器后重试。" : "保存失败，草稿仍保留在此页面。请重试。");
+    } finally { setSaving(false); }
+  }
+
+  async function reloadDiskContent() {
+    if (selectedId === null) return;
+    try {
+      const detail = await api.getRule(selectedId);
+      setDetailState({ status: "ready", detail });
+      setDraft(detail.content);
+      setConflict(null);
+      setSaveError("");
+    } catch {
+      setSaveError("无法重新读取磁盘内容；当前草稿仍保留。");
+    }
+  }
+
+  async function copyDraft() {
+    try {
+      await navigator.clipboard.writeText(draft);
+      setCopiedDraft(true);
+      window.setTimeout(() => setCopiedDraft(false), 1800);
+    } catch { setSaveError("无法访问剪贴板；请手动复制草稿。"); }
+  }
+
+  async function createRule() {
+    if (editing && detailState.status === "ready" && draft !== detailState.detail.content
+      && !window.confirm("当前有未保存的草稿。创建后打开新规则会离开该草稿，仍要继续吗？")) return;
+    const request: CreateRuleRequest = {
+      rootId: createRootId,
+      relativeDirectory: createDirectory,
+      format: createFormat,
+      content: createContent,
+    };
+    setCreating(true);
+    setCreateError("");
+    try {
+      const created = await api.createRule(request);
+      const { content: _content, ...summary } = created;
+      setRules((current) => [...(current ?? []), summary].sort((a, b) => a.title.localeCompare(b.title) || a.relativePath.localeCompare(b.relativePath)));
+      setSelectedId(created.id);
+      setDetailState({ status: "ready", detail: created });
+      setDraft(created.content);
+      setEditing(true);
+      setConflict(null);
+      setCreateOpen(false);
+      setCreateDirectory(".");
+      setCreateFormat("agents");
+      setCreateContent(ruleTemplate("agents"));
+    } catch (error) {
+      setCreateError(error instanceof RuleWriteRequestError
+        ? error.message
+        : error instanceof ConnectorUnavailableError
+          ? "创建失败。请确认本地连接器并重试；现有文件不会被覆盖。"
+          : "创建失败。请检查相对目录和目标文件；现有文件不会被覆盖。");
+    } finally { setCreating(false); }
   }
 
   return <section className="rules-library" aria-labelledby="rules-title">
-    <header className="workspace-header"><div><p className="breadcrumbs">规则库 <span>/</span> 只读索引</p><h1 id="rules-title">多工具规则库</h1><p className="subtitle">配对后仅查看已发现规则的元数据与原文；不会加载、执行或修改任何工具规则。</p></div><div className="scope-stamp"><span>范围</span><strong>只读 · 内存会话</strong></div></header>
+    <header className="workspace-header"><div><p className="breadcrumbs">规则库 <span>/</span> 本地规则</p><h1 id="rules-title">多工具规则库</h1><p className="subtitle">查看、编辑并显式保存授权目录中的规则文件。保存成功表示源文件已写入，不代表目标工具已加载。</p></div><div className="scope-stamp"><span>范围</span><strong>本地 · 显式写入</strong></div></header>
     {rules === null && restoringSession && <div className="state-panel loading"><span className="pulse" aria-hidden="true" /><div><p className="eyebrow">SESSION</p><h2>正在恢复已配对会话</h2><p>若会话仍有效，将直接恢复规则索引。</p></div></div>}
     {rules === null && !restoringSession && <section className="pairing-panel" aria-labelledby="pairing-title"><p className="eyebrow">SESSION PAIRING</p><h2 id="pairing-title">配对本次规则会话</h2><p>输入一次性 bootstrap token 和要扫描的本地根目录。授权令牌仅保留在页面内存中，刷新页面后需重新配对。</p><label>Bootstrap token<input type="password" autoComplete="off" value={bootstrapToken} onChange={(event) => setBootstrapToken(event.target.value)} /></label><label>规则根目录<textarea value={rootInput} onChange={(event) => setRootInput(event.target.value)} placeholder="每行一个本地绝对路径" /></label>{pairingError && <p className="pairing-error" role="alert">配对失败。请确认 token、根目录与本地 Connector，然后重试。</p>}<button className="pair-button" type="button" disabled={pairing} onClick={() => void pair()}>{pairing ? "正在配对…" : "配对并读取规则"}</button></section>}
-    {rules !== null && <><div className="rule-filters" aria-label="规则筛选"><label>关键词<input value={filters.query} onChange={(event) => setFilters((value) => ({ ...value, query: event.target.value }))} placeholder="标题、摘要或路径" /></label><label>根目录<select value={filters.rootId} onChange={(event) => setFilters((value) => ({ ...value, rootId: event.target.value }))}><option value="all">全部根目录</option>{rootIds.map((rootId) => <option key={rootId} value={rootId}>{rootId}</option>)}</select></label><label>格式<select value={filters.format} onChange={(event) => setFilters((value) => ({ ...value, format: event.target.value as RuleFilters["format"] }))}><option value="all">全部格式</option>{(Object.keys(formatLabel) as RuleFormat[]).map((format) => <option key={format} value={format}>{formatLabel[format]}</option>)}</select></label></div>
-      <div className="rules-layout"><div className="rule-list" aria-live="polite"><p className="rule-count">{visibleRules.length} 条规则</p>{visibleRules.length === 0 && <p className="empty-rules">没有匹配的规则。</p>}{visibleRules.map((rule) => <button key={rule.id} type="button" className={`rule-item ${selectedId === rule.id ? "selected" : ""}`} onClick={() => setSelectedId(rule.id)}><span className="rule-item-top"><strong>{rule.title}</strong><span className={`rule-status ${rule.toolStatus}`}>{ruleStatusLabel(rule.toolStatus)}</span></span><span className="rule-path">{rule.relativePath}</span><span className="rule-summary">{rule.summary}</span><span className="rule-tags"><span>{formatLabel[rule.format]}</span><span>根：{rule.rootId}</span><span>指纹：{rule.contentVersion}</span></span></button>)}</div>
-        <aside className="rule-detail" aria-label="规则详情">{detailState.status === "idle" && <div className="detail-empty"><p className="eyebrow">DETAIL</p><h2>选择一条规则</h2><p>原文仅在选择规则后经已配对会话读取，并以只读形式展示。</p></div>}{detailState.status === "loading" && <div className="detail-empty"><p className="eyebrow">DETAIL</p><h2>正在读取原文</h2><p>不会执行或写入规则文件。</p></div>}{detailState.status === "error" && <div className="detail-empty"><p className="eyebrow">DETAIL UNAVAILABLE</p><h2>无法读取规则原文</h2><p>会话可能已过期，或规则已不可用。</p><button className="retry-button" type="button" onClick={() => setDetailRequest((value) => value + 1)}>重新读取</button></div>}{detailState.status === "ready" && <><p className="eyebrow">READ ONLY SOURCE</p><h2>{detailState.detail.title}</h2><dl className="rule-metadata"><dt>格式</dt><dd>{formatLabel[detailState.detail.format]}</dd><dt>路径</dt><dd>{detailState.detail.relativePath}</dd><dt>根目录</dt><dd>{detailState.detail.rootId}</dd><dt>指纹</dt><dd>{detailState.detail.contentVersion}</dd><dt>工具状态</dt><dd>{ruleStatusLabel(detailState.detail.toolStatus)}</dd></dl><textarea className="rule-source" value={detailState.detail.content} readOnly aria-label={`${detailState.detail.title} 原文`} /></>}</aside>
+    {rules !== null && <><div className="rule-toolbar"><div className="rule-filters" aria-label="规则筛选"><label>关键词<input value={filters.query} onChange={(event) => setFilters((value) => ({ ...value, query: event.target.value }))} placeholder="标题、摘要或路径" /></label><label>根目录<select value={filters.rootId} onChange={(event) => setFilters((value) => ({ ...value, rootId: event.target.value }))}><option value="all">全部根目录</option>{rootIds.map((rootId) => <option key={rootId} value={rootId}>{roots.find((root) => root.id === rootId)?.path ?? rootId}</option>)}</select></label><label>格式<select value={filters.format} onChange={(event) => setFilters((value) => ({ ...value, format: event.target.value as RuleFilters["format"] }))}><option value="all">全部格式</option>{(Object.keys(formatLabel) as RuleFormat[]).map((format) => <option key={format} value={format}>{formatLabel[format]}</option>)}</select></label></div><button className="primary-action" type="button" onClick={() => { setCreateRootId(roots[0]?.id ?? ""); setCreateOpen(true); setCreateError(""); }}>新建规则</button></div>
+      {createOpen && <section className="create-panel" aria-labelledby="create-rule-title"><div className="create-panel-heading"><div><p className="eyebrow">NEW RULE FILE</p><h2 id="create-rule-title">新建规则</h2></div><button className="secondary-action" type="button" onClick={() => setCreateOpen(false)}>取消</button></div><div className="create-fields"><label>授权根目录<select value={createRootId} onChange={(event) => setCreateRootId(event.target.value)}>{roots.map((root) => <option key={root.id} value={root.id}>{root.path}</option>)}</select></label><label>相对目录<input value={createDirectory} onChange={(event) => setCreateDirectory(event.target.value)} placeholder=". 或例如 .agents/skills/review" /></label><label>格式<select value={createFormat} onChange={(event) => { const format = event.target.value as RuleFormat; setCreateFormat(format); setCreateContent(ruleTemplate(format)); }}><option value="agents">AGENTS.md</option><option value="claude">CLAUDE.md</option><option value="skill">SKILL.md</option></select></label></div><p className="target-preview"><span>将创建</span><code>{targetPath(roots.find((root) => root.id === createRootId), createDirectory, createFormat)}</code></p><label className="content-field">初始内容<textarea className="rule-source create-source" value={createContent} onChange={(event) => setCreateContent(event.target.value)} /></label>{createError && <p className="write-error" role="alert">{createError}</p>}<button className="primary-action" type="button" disabled={creating || roots.length === 0 || createRootId === ""} onClick={() => void createRule()}>{creating ? "正在创建…" : "确认创建"}</button></section>}
+      <div className="rules-layout"><div className="rule-list" aria-live="polite"><p className="rule-count">{visibleRules.length} 条规则</p>{visibleRules.length === 0 && <p className="empty-rules">没有匹配的规则。</p>}{visibleRules.map((rule) => <button key={rule.id} type="button" className={`rule-item ${selectedId === rule.id ? "selected" : ""}`} onClick={() => selectRule(rule.id)}><span className="rule-item-top"><strong>{rule.title}</strong><span className={`rule-status ${rule.toolStatus}`}>{ruleStatusLabel(rule.toolStatus)}</span></span><span className="rule-path">{rule.relativePath}</span><span className="rule-summary">{rule.summary}</span><span className="rule-tags"><span>{formatLabel[rule.format]}</span><span>根：{roots.find((root) => root.id === rule.rootId)?.path ?? rule.rootId}</span><span>指纹：{rule.contentVersion}</span></span></button>)}</div>
+        <aside className="rule-detail" aria-label="规则详情">{detailState.status === "idle" && <div className="detail-empty"><p className="eyebrow">DETAIL</p><h2>选择一条规则</h2><p>选择文件查看原文，按需进入编辑并显式保存。</p></div>}{detailState.status === "loading" && <div className="detail-empty"><p className="eyebrow">DETAIL</p><h2>正在读取原文</h2><p>尚未对文件作出更改。</p></div>}{detailState.status === "error" && <div className="detail-empty"><p className="eyebrow">DETAIL UNAVAILABLE</p><h2>无法读取规则原文</h2><p>会话可能已过期，或规则已不可用。</p><button className="retry-button" type="button" onClick={() => setDetailRequest((value) => value + 1)}>重新读取</button></div>}{detailState.status === "ready" && <><div className="detail-title-row"><div><p className="eyebrow">{editing ? "EDIT SOURCE" : "LOCAL SOURCE"}</p><h2>{detailState.detail.title}</h2></div>{editing ? <div className="detail-actions"><button className="secondary-action" type="button" disabled={saving} onClick={() => { setEditing(false); setDraft(detailState.detail.content); setConflict(null); setSaveError(""); }}>取消编辑</button><button className="primary-action" type="button" disabled={saving || conflict !== null || draft === detailState.detail.content} onClick={() => void saveDraft(detailState.detail)}>{saving ? "正在保存…" : "保存"}</button></div> : <button className="secondary-action" type="button" onClick={() => beginEdit(detailState.detail)}>编辑</button>}</div><dl className="rule-metadata"><dt>格式</dt><dd>{formatLabel[detailState.detail.format]}</dd><dt>路径</dt><dd>{detailState.detail.relativePath}</dd><dt>根目录</dt><dd>{roots.find((root) => root.id === detailState.detail.rootId)?.path ?? detailState.detail.rootId}</dd><dt>指纹</dt><dd>{detailState.detail.contentVersion}</dd><dt>工具状态</dt><dd>{ruleStatusLabel(detailState.detail.toolStatus)}</dd></dl>{editing ? <><textarea className="rule-source" value={draft} onChange={(event) => { setDraft(event.target.value); setSaveError(""); }} aria-label={`${detailState.detail.title} 编辑内容`} /><p className="draft-status">{draft === detailState.detail.content ? "没有未保存的修改" : "草稿尚未保存"}</p>{conflict && <section className="conflict-panel" role="alert"><h3>磁盘文件已变化</h3><p>保存时发现文件版本已更新。你的草稿仍保留；可重新载入磁盘内容，或复制草稿后自行处理。</p><div className="detail-actions"><button className="secondary-action" type="button" onClick={() => void reloadDiskContent()}>重新载入磁盘内容</button><button className="secondary-action" type="button" onClick={() => void copyDraft()}>{copiedDraft ? "已复制草稿" : "复制草稿"}</button></div><p className="disk-version">磁盘版本：{conflict.contentVersion}</p></section>}{saveError && <p className="write-error" role="alert">{saveError}</p>}</> : <textarea className="rule-source" value={detailState.detail.content} readOnly aria-label={`${detailState.detail.title} 原文`} />}</>}</aside>
       </div></>}
   </section>;
 }

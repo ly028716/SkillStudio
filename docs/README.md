@@ -1,17 +1,21 @@
-# SkillStudio 设计与规划
+# SkillStudio 文档索引
 
-更新日期：2026-09-05。状态：**评审稿，尚未实施**。
+更新日期：2026-09-29。
 
-已确认：作者与使用者并重；定位为“连接不同 Agent Harness 的 Skill 创作与验证工作台”；采用独立验证工作台方案；首版真实运行 Codex 与 Hermes，DeepSeek Harness 提供兼容诊断和适配器预留。
+## 当前产品规格
 
-## 阅读顺序
+1. [多工具个人规则工作台](superpowers/specs/2026-09-28-multitool-personal-rules-workbench.md)：当前 MVP 的目标用户、核心任务、工具适配器、转换与同步范围。
+2. [规则编辑与安全写入设计](superpowers/specs/2026-09-29-rule-editing-and-safe-write-design.md)：创建、显式保存、冲突恢复和文件系统边界。
+3. [规则安全写入实施计划](superpowers/plans/2026-09-29-rule-editing-and-safe-write.md)：契约、仓库、API、Web 与文档任务。
+4. [开发说明](development.md)：本地启动、会话配对和规则写入边界。
 
-1. [多 Harness 产品设计](superpowers/specs/2026-09-05-skillstudio-multi-harness-design.md)：已批准的定位、系统边界、用户流程、领域模型、适配器和验证方法。
-2. [项目现状与关键决策](analysis.md)：初始证据、缺口、方案取舍和风险。
-3. [原产品需求](superpowers/specs/2026-09-05-skillstudio-product.md)：单宿主阶段的详细文件与运行规则；与新设计冲突时以多 Harness 产品设计为准。
-4. [原 UI 与交互设计](superpowers/specs/2026-09-05-skillstudio-ui.md)：基础编辑体验和旧定位概念图；需按新设计重新进行视觉探索。
-5. [原实施路线图](superpowers/plans/2026-09-05-skillstudio-roadmap.md)：作为工作量与安全验证参考；需在新规格确认后重写。
+## 历史规格与背景
 
-现有视觉概念使用旧单宿主定位生成，属于历史设计探索，不是新定位的视觉目标或应用截图。[生成提示词](design/prompts.md)保留原设计输入。
+- [项目现状与关键决策](analysis.md)：早期需求分析及风险记录；产品方向已由 2026-09-28 规格更新。
+- [多 Harness 产品设计](superpowers/specs/2026-09-05-skillstudio-multi-harness-design.md)：历史方向，曾以 Skill 验证和 Harness 运行为主，不是当前 MVP 规格。
+- [M0 Harness 能力基线](decisions/0001-harness-capability-baseline.md)：只读环境探测的证据边界，不证明规则已加载。
+- [旧路线图与 UI 规格](superpowers/plans/2026-09-05-skillstudio-roadmap.md)、[产品规格](superpowers/specs/2026-09-05-skillstudio-product.md)、[UI 规格](superpowers/specs/2026-09-05-skillstudio-ui.md)：历史参考。
 
-本次未初始化应用、安装项目依赖、执行真实 Agent 任务或提交 Git。应用开发须在设计选择后按阶段实施。
+## 设计素材
+
+早期视觉概念图为历史探索，不是当前产品截图或最终视觉规范。原始设计提示词见 [prompts.md](design/prompts.md)。

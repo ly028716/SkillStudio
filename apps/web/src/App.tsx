@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 
 import type { CapabilityFact, FactStatus, HarnessReport } from "@skillstudio/contracts";
 import { createConnectorSessionClient, getHarnessReports } from "./api/client.js";
+import { AdaptersPage } from "./features/adapters/AdaptersPage.js";
 import { RulesLibraryPage } from "./features/rules/RulesLibraryPage.js";
 
 const connectorBaseUrl = import.meta.env?.VITE_CONNECTOR_BASE_URL ?? "";
@@ -109,7 +110,7 @@ export function App() {
   const [reports, setReports] = useState<HarnessReport[] | null>(null);
   const [unavailable, setUnavailable] = useState(false);
   const [requestVersion, setRequestVersion] = useState(0);
-  const [page, setPage] = useState<"harness" | "rules">("harness");
+  const [page, setPage] = useState<"harness" | "rules" | "adapters">("harness");
   const rulesApi = useMemo(() => createConnectorSessionClient(fetch, connectorBaseUrl), []);
 
   useEffect(() => {
@@ -142,6 +143,7 @@ export function App() {
           <a className={`nav-item ${page === "harness" ? "active" : ""}`} href="#workspace" onClick={() => setPage("harness")}><span aria-hidden="true">◫</span> 工作台</a>
           <a className={`nav-item ${page === "harness" ? "active" : ""}`} href="#matrix" onClick={() => setPage("harness")}><span aria-hidden="true">◌</span> Harness 能力</a>
           <a className={`nav-item ${page === "rules" ? "active" : ""}`} href="#rules" onClick={(event) => { event.preventDefault(); setPage("rules"); }}><span aria-hidden="true">▤</span> 规则库</a>
+          <a className={`nav-item ${page === "adapters" ? "active" : ""}`} href="#adapters" onClick={(event) => { event.preventDefault(); setPage("adapters"); }}><span aria-hidden="true">◎</span> 工具适配器</a>
           <a className="nav-item" href="#boundary" onClick={() => setPage("harness")}><span aria-hidden="true">◇</span> M0 边界</a>
         </nav>
         <div className="rail-note">
@@ -151,7 +153,7 @@ export function App() {
       </aside>
 
       <main id="workspace" className="workspace">
-        {page === "rules" ? <RulesLibraryPage api={rulesApi} /> : <>
+        {page === "rules" ? <RulesLibraryPage api={rulesApi} /> : page === "adapters" ? <AdaptersPage connectorBaseUrl={connectorBaseUrl} /> : <>
         <header className="workspace-header">
           <div>
             <p className="breadcrumbs">工作台 <span>/</span> 本地能力基线</p>

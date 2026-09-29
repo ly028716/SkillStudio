@@ -2,11 +2,62 @@ export const CONTRACT_SCHEMA_VERSION = "2026-09-10" as const;
 
 export type HarnessKind = "codex" | "hermes" | "deepseek";
 
-/** The supported on-disk rule document formats for the first read-only release. */
+/** The supported on-disk rule document formats for the current MVP foundation. */
 export type RuleFormat = "skill" | "claude" | "agents";
 
 /** How confidently the owning tool associates this document with a known path. */
 export type RuleToolStatus = "known_path" | "generic" | "unknown";
+
+export type ToolAdapterCapabilityStatus = "supported" | "partial" | "unknown" | "unsupported";
+export type ToolAdapterCapabilityKey = "discovery" | "read" | "write" | "loadVerification";
+
+export interface ToolAdapterEvidence {
+  kind: "official_documentation" | "implementation" | "manual";
+  claim: string;
+  source: string;
+  url?: string;
+}
+
+export interface ToolAdapterCapability {
+  key: ToolAdapterCapabilityKey;
+  status: ToolAdapterCapabilityStatus;
+  summary: string;
+  evidence: ToolAdapterEvidence[];
+}
+
+export interface ToolAdapterLocation {
+  scope: "repository" | "user" | "system" | "not_configured";
+  pattern: string;
+  purpose: string;
+}
+
+export interface ToolAdapterReport {
+  schemaVersion: typeof CONTRACT_SCHEMA_VERSION;
+  id: string;
+  displayName: string;
+  summary: string;
+  status: ToolAdapterCapabilityStatus;
+  supportedFormats: RuleFormat[];
+  locations: ToolAdapterLocation[];
+  capabilities: ToolAdapterCapability[];
+}
+
+export interface CreateRuleRequest {
+  rootId: string;
+  relativeDirectory: string;
+  format: RuleFormat;
+  content: string;
+}
+
+export interface UpdateRuleRequest {
+  content: string;
+  baseVersion: string;
+}
+
+export interface RuleWriteConflict {
+  contentVersion: string;
+  content: string;
+}
 
 export interface RuleRoot {
   schemaVersion: typeof CONTRACT_SCHEMA_VERSION;
@@ -77,9 +128,11 @@ export interface ApiEnvelope<T> {
 }
 
 export interface ApiError {
-  code: "CONNECTOR_UNAVAILABLE" | "INVALID_REQUEST" | "NOT_FOUND" | "INTERNAL";
+  code: "CONNECTOR_UNAVAILABLE" | "INVALID_REQUEST" | "NOT_FOUND" | "INTERNAL"
+    | "UNAUTHORIZED" | "CONFLICT" | "ALREADY_EXISTS" | "PATH_OUTSIDE_ROOT" | "LIMIT_EXCEEDED" | "READ_ONLY";
   message: string;
   requestId: string;
+  current?: RuleWriteConflict;
 }
 
 export interface HarnessDiscoveryPort {

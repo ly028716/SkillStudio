@@ -2,13 +2,14 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import { randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
 
-import { createEnvelope, type HarnessReport, type RuleFormat } from "@skillstudio/contracts";
+import { createEnvelope, type CreateRuleRequest, type HarnessReport, type RuleFormat, type UpdateRuleRequest } from "@skillstudio/contracts";
 
 import {
   createHarnessesService,
   type HarnessesService,
 } from "../harnesses/service.js";
 import { RuleSessionStore } from "../auth/sessions.js";
+import { listToolAdapters } from "../adapters/registry.js";
 import { RuleRepository, RuleRepositoryError } from "../rules/repository.js";
 
 const LOOPBACK_ADDRESS = "127.0.0.1";
@@ -25,6 +26,7 @@ interface ConnectorServerOptions {
   harnesses?: HarnessesService;
   rules?: RuleRepository;
   isRuleSessionAuthorized?: (request: IncomingMessage) => boolean;
+  isRuleRootAuthorized?: (request: IncomingMessage, rootId: string) => boolean;
   sessions?: RuleSessionStore;
   bootstrapToken?: string;
 }
@@ -81,16 +83,51 @@ function isBootstrapRequest(value: unknown): value is { roots: string[] } {
     && (value as { roots: unknown[] }).roots.every((root) => typeof root === "string");
 }
 
-async function readJsonBody(request: IncomingMessage): Promise<unknown> {
+async function readJsonBody(request: IncomingMessage, maxBytes = 64 * 1024): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request) {
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += bytes.length;
-    if (size > 64 * 1024) throw new Error("body too large");
+    if (size > maxBytes) throw new Error("body too large");
     chunks.push(bytes);
   }
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseCreateRuleRequest(value: unknown): CreateRuleRequest | null {
+  if (!isRecord(value) || Object.keys(value).some((key) => !["rootId", "relativeDirectory", "format", "content"].includes(key))) return null;
+  if (typeof value.rootId !== "string" || typeof value.relativeDirectory !== "string" || typeof value.content !== "string") return null;
+  if (value.format !== "skill" && value.format !== "claude" && value.format !== "agents") return null;
+  return { rootId: value.rootId, relativeDirectory: value.relativeDirectory, format: value.format, content: value.content };
+}
+
+function parseUpdateRuleRequest(value: unknown): UpdateRuleRequest | null {
+  if (!isRecord(value) || Object.keys(value).some((key) => !["content", "baseVersion"].includes(key))) return null;
+  if (typeof value.content !== "string" || typeof value.baseVersion !== "string") return null;
+  return { content: value.content, baseVersion: value.baseVersion };
+}
+
+function writeRuleError(response: import("node:http").ServerResponse, requestId: string, error: unknown): void {
+  if (!(error instanceof RuleRepositoryError)) {
+    writeJson(response, 500, { code: "INTERNAL", message: "The connector could not write the rule.", requestId });
+    return;
+  }
+  const status = error.code === "NOT_FOUND" ? 404
+    : error.code === "CONFLICT" || error.code === "ALREADY_EXISTS" ? 409
+      : error.code === "LIMIT_EXCEEDED" ? 413
+        : error.code === "PATH_OUTSIDE_ROOT" ? 403
+          : 400;
+  writeJson(response, status, {
+    code: error.code,
+    message: error.message,
+    requestId,
+    ...(error.current === undefined ? {} : { current: error.current }),
+  });
 }
 
 async function rollbackRoots(rules: RuleRepository, rootIds: string[]): Promise<void> {
@@ -121,6 +158,7 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
   const rules = options.rules ?? new RuleRepository();
   const sessions = options.sessions ?? new RuleSessionStore(options.bootstrapToken);
   const isRuleSessionAuthorized = options.isRuleSessionAuthorized ?? ((request) => sessions.isAuthorized(request));
+  const isRuleRootAuthorized = options.isRuleRootAuthorized ?? ((request, rootId) => sessions.isAuthorizedForRoot(request, rootId));
   const server = createServer(async (request, response) => {
     const id = requestId();
     const url = new URL(request.url ?? "/", `http://${LOOPBACK_ADDRESS}`);
@@ -140,7 +178,7 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
           return;
         }
         const registration = await addBootstrapRoots(rules, body.roots);
-        const sessionToken = sessions.commitBootstrap(reservation);
+        const sessionToken = sessions.commitBootstrap(reservation, registration.rootIds);
         if (sessionToken === null) {
           await rollbackRoots(rules, registration.rootIds);
           sessions.abortBootstrap(reservation);
@@ -152,6 +190,71 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
         sessions.abortBootstrap(reservation);
         writeJson(response, 400, invalidRuleQuery(id));
       }
+      return;
+    }
+
+    if (pathname === "/api/rules" && request.method === "POST") {
+      if (!isRuleSessionAuthorized(request)) {
+        writeJson(response, 401, unauthorized(id));
+        return;
+      }
+      let body: unknown;
+      try { body = await readJsonBody(request, 7 * 1024 * 1024); } catch (error) {
+        if (error instanceof Error && error.message === "body too large") {
+          writeJson(response, 413, { code: "LIMIT_EXCEEDED", message: "规则请求超过大小限制。", requestId: id });
+        } else writeJson(response, 400, invalidRuleQuery(id));
+        return;
+      }
+      const createRequest = parseCreateRuleRequest(body);
+      if (createRequest === null) {
+        writeJson(response, 400, invalidRuleQuery(id));
+        return;
+      }
+      if (!isRuleRootAuthorized(request, createRequest.rootId)) {
+        writeJson(response, 403, { code: "PATH_OUTSIDE_ROOT", message: "该会话未授权此规则根目录。", requestId: id });
+        return;
+      }
+      try {
+        writeJson(response, 201, createEnvelope(id, await rules.createRule(createRequest)));
+      } catch (error) { writeRuleError(response, id, error); }
+      return;
+    }
+
+    const updateRuleId = pathname.match(/^\/api\/rules\/([^/]+)\/content$/)?.[1];
+    if (updateRuleId !== undefined && request.method === "PUT") {
+      if (!isRuleSessionAuthorized(request)) {
+        writeJson(response, 401, unauthorized(id));
+        return;
+      }
+      let decodedRuleId: string;
+      try { decodedRuleId = decodeURIComponent(updateRuleId); } catch {
+        writeJson(response, 400, invalidRuleQuery(id));
+        return;
+      }
+      const summary = rules.listRules().find((rule) => rule.id === decodedRuleId);
+      if (summary === undefined) {
+        writeJson(response, 404, notFound(id));
+        return;
+      }
+      if (!isRuleRootAuthorized(request, summary.rootId)) {
+        writeJson(response, 403, { code: "PATH_OUTSIDE_ROOT", message: "该会话未授权此规则根目录。", requestId: id });
+        return;
+      }
+      let body: unknown;
+      try { body = await readJsonBody(request, 7 * 1024 * 1024); } catch (error) {
+        if (error instanceof Error && error.message === "body too large") {
+          writeJson(response, 413, { code: "LIMIT_EXCEEDED", message: "规则请求超过大小限制。", requestId: id });
+        } else writeJson(response, 400, invalidRuleQuery(id));
+        return;
+      }
+      const updateRequest = parseUpdateRuleRequest(body);
+      if (updateRequest === null) {
+        writeJson(response, 400, invalidRuleQuery(id));
+        return;
+      }
+      try {
+        writeJson(response, 200, createEnvelope(id, await rules.updateRule(decodedRuleId, updateRequest)));
+      } catch (error) { writeRuleError(response, id, error); }
       return;
     }
 
@@ -175,6 +278,11 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
           requestId: id,
         });
       }
+      return;
+    }
+
+    if (pathname === "/api/adapters") {
+      writeJson(response, 200, createEnvelope(id, listToolAdapters()));
       return;
     }
 

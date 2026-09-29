@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, readdir, realpath, stat } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, rename, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 
-import { CONTRACT_SCHEMA_VERSION, type RuleDetail, type RuleFormat, type RuleRoot, type RuleScanIssue, type RuleScanResult, type RuleSummary } from "@skillstudio/contracts";
+import { CONTRACT_SCHEMA_VERSION, type CreateRuleRequest, type RuleDetail, type RuleFormat, type RuleRoot, type RuleScanIssue, type RuleScanResult, type RuleSummary, type RuleWriteConflict, type UpdateRuleRequest } from "@skillstudio/contracts";
 
 import { classifyRuleFile, getRuleToolStatus, summarizeRuleContent } from "./formats.js";
 
@@ -20,8 +20,9 @@ interface RootState {
 
 export class RuleRepositoryError extends Error {
   constructor(
-    readonly code: "INVALID_REQUEST" | "ROOT_UNAVAILABLE" | "PATH_OUTSIDE_ROOT" | "NOT_FOUND" | "LIMIT_EXCEEDED",
+    readonly code: "INVALID_REQUEST" | "ROOT_UNAVAILABLE" | "PATH_OUTSIDE_ROOT" | "NOT_FOUND" | "LIMIT_EXCEEDED" | "ALREADY_EXISTS" | "CONFLICT",
     message: string,
+    readonly current?: RuleWriteConflict,
   ) {
     super(message);
     this.name = "RuleRepositoryError";
@@ -141,6 +142,7 @@ async function readRuleContent(root: string, filePath: string, beforeOpen?: Rule
 /** Read-only index for the first three supported local rule document formats. */
 export class RuleRepository {
   private readonly roots = new Map<string, RootState>();
+  private readonly writes = new Map<string, Promise<void>>();
 
   constructor(private readonly options: RuleRepositoryOptions = {}) {}
 
@@ -322,6 +324,208 @@ export class RuleRepository {
     }
     throw new RuleRepositoryError("NOT_FOUND", "找不到该规则，请重新扫描目录。");
   }
+
+  async createRule(request: CreateRuleRequest): Promise<RuleDetail> {
+    validateContent(request.content);
+    if (request.format !== "skill" && request.format !== "claude" && request.format !== "agents") {
+      throw new RuleRepositoryError("INVALID_REQUEST", "规则格式无效。");
+    }
+    const state = this.roots.get(request.rootId);
+    if (state === undefined) throw new RuleRepositoryError("NOT_FOUND", "找不到该规则根目录。");
+
+    const relativeDirectory = validateRelativeDirectory(request.relativeDirectory);
+    const root = await assertRootAvailable(state.root.path);
+    let directory = root;
+    for (const segment of relativeDirectory) {
+      directory = path.join(directory, segment);
+      try {
+        await mkdir(directory);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+          throw new RuleRepositoryError("PATH_OUTSIDE_ROOT", "无法在授权目录内创建目标目录。");
+        }
+      }
+      await assertSafeDirectory(root, directory);
+    }
+
+    const fileName = fileNameForFormat(request.format);
+    const filePath = path.join(directory, fileName);
+    const relativePath = normalizedRelativePath(root, filePath);
+    const id = ruleId(root, relativePath);
+    const content = request.content;
+    let handle;
+    try {
+      handle = await open(filePath, "wx", 0o600);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        throw new RuleRepositoryError("ALREADY_EXISTS", "目标规则文件已存在，不会覆盖。");
+      }
+      throw new RuleRepositoryError("PATH_OUTSIDE_ROOT", "无法在授权目录内创建规则文件。");
+    }
+    try {
+      await handle.writeFile(content, "utf8");
+      await handle.sync();
+    } catch {
+      await handle.close();
+      await unlink(filePath).catch(() => undefined);
+      throw new RuleRepositoryError("ROOT_UNAVAILABLE", "规则文件未能完整写入。");
+    }
+    await handle.close();
+
+    try {
+      await assertSafeDirectory(root, directory);
+      const read = await readRuleContent(root, filePath, this.options.beforeSecureOpenForTests);
+      const summary = summarize(request.rootId, id, relativePath, fileName, request.format, read.content, directory);
+      state.rules.set(id, summary);
+      return { ...summary, content: read.content };
+    } catch (error) {
+      // The newly created file is intentionally retained if a post-write safety
+      // check fails; deleting by pathname could follow an attacker replacement.
+      if (error instanceof RuleRepositoryError) throw error;
+      throw new RuleRepositoryError("ROOT_UNAVAILABLE", "已创建的规则文件无法安全复核。");
+    }
+  }
+
+  async updateRule(id: string, request: UpdateRuleRequest): Promise<RuleDetail> {
+    validateContent(request.content);
+    if (typeof request.baseVersion !== "string" || request.baseVersion.length === 0 || request.baseVersion.length > 200) {
+      throw new RuleRepositoryError("INVALID_REQUEST", "规则版本无效。");
+    }
+
+    const state = [...this.roots.values()].find((candidate) => candidate.rules.has(id));
+    if (state === undefined) throw new RuleRepositoryError("NOT_FOUND", "找不到该规则，请重新扫描目录。");
+    const initial = state.rules.get(id)!;
+    const filePath = path.join(state.root.path, ...initial.relativePath.split("/"));
+    return this.withWriteLock(filePath, async () => {
+      const root = await assertRootAvailable(state.root.path);
+      const current = await readRuleContent(root, filePath, this.options.beforeSecureOpenForTests);
+      const version = contentVersion(current.content);
+      if (version !== request.baseVersion) {
+        throw new RuleRepositoryError("CONFLICT", "磁盘规则已变化，请检查最新内容后再继续。", {
+          contentVersion: version,
+          content: current.content,
+        });
+      }
+
+      const directory = path.dirname(filePath);
+      await assertSafeDirectory(root, directory);
+      const tempPath = path.join(directory, `.skillstudio-${randomUUID()}.tmp`);
+      let tempCreated = false;
+      try {
+        const handle = await open(tempPath, "wx", 0o600);
+        tempCreated = true;
+        try {
+          await handle.writeFile(request.content, "utf8");
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+
+        // Check again after the temporary file is durable, immediately before
+        // replacement, so external edits made during the write are detected.
+        await assertRootAvailable(root);
+        await assertSafeDirectory(root, directory);
+        const latest = await readRuleContent(root, filePath, this.options.beforeSecureOpenForTests);
+        const latestVersion = contentVersion(latest.content);
+        if (latestVersion !== request.baseVersion) {
+          throw new RuleRepositoryError("CONFLICT", "磁盘规则已变化，请检查最新内容后再继续。", {
+            contentVersion: latestVersion,
+            content: latest.content,
+          });
+        }
+        await rename(tempPath, filePath);
+        tempCreated = false;
+      } catch (error) {
+        if (tempCreated) await unlink(tempPath).catch(() => undefined);
+        if (error instanceof RuleRepositoryError) throw error;
+        throw new RuleRepositoryError("ROOT_UNAVAILABLE", "规则文件保存失败，原文件保持不变。");
+      }
+
+      const saved = await readRuleContent(root, filePath, this.options.beforeSecureOpenForTests);
+      const format = classifyRuleFile(path.basename(saved.canonicalFile));
+      if (format === null) throw new RuleRepositoryError("NOT_FOUND", "规则文件格式已不受支持，请重新扫描目录。");
+      const summary = summarize(initial.rootId, id, initial.relativePath, path.basename(saved.canonicalFile) as RuleSummary["fileName"], format, saved.content, path.dirname(saved.canonicalFile));
+      state.rules.set(id, summary);
+      return { ...summary, content: saved.content };
+    });
+  }
+
+  private async withWriteLock<T>(key: string, operation: () => Promise<T>): Promise<T> {
+    const previous = this.writes.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => { release = resolve; });
+    const tail = previous.then(() => current);
+    this.writes.set(key, tail);
+    await previous;
+    try {
+      return await operation();
+    } finally {
+      release();
+      if (this.writes.get(key) === tail) this.writes.delete(key);
+    }
+  }
+}
+
+function validateContent(content: unknown): asserts content is string {
+  if (typeof content !== "string") throw new RuleRepositoryError("INVALID_REQUEST", "规则内容必须是文本。");
+  if (Buffer.byteLength(content, "utf8") > MAX_RULE_BYTES) throw new RuleRepositoryError("LIMIT_EXCEEDED", "规则内容超过 1 MiB。");
+}
+
+function validateRelativeDirectory(value: unknown): string[] {
+  if (typeof value !== "string" || value.length === 0) throw new RuleRepositoryError("INVALID_REQUEST", "目标目录无效。");
+  if (value === ".") return [];
+  if (path.isAbsolute(value) || /^[a-zA-Z]:/.test(value) || value.startsWith("\\\\")) {
+    throw new RuleRepositoryError("PATH_OUTSIDE_ROOT", "目标目录必须是授权根内的相对路径。");
+  }
+  const segments = value.split(/[\\/]/);
+  const reservedDevice = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+  if (segments.some((segment) => segment === "" || segment === "." || segment === ".." || /[<>:"|?*\u0000-\u001f]/.test(segment) || /[. ]$/.test(segment) || reservedDevice.test(segment))) {
+    throw new RuleRepositoryError("PATH_OUTSIDE_ROOT", "目标目录包含无效或不安全的路径段。");
+  }
+  return segments;
+}
+
+function fileNameForFormat(format: RuleFormat): RuleSummary["fileName"] {
+  return format === "skill" ? "SKILL.md" : format === "claude" ? "CLAUDE.md" : "AGENTS.md";
+}
+
+async function assertRootAvailable(rootPath: string): Promise<string> {
+  try {
+    const canonical = await realpath(rootPath);
+    const rootStat = await lstat(rootPath);
+    if (canonical !== rootPath || !rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error("root changed");
+    return canonical;
+  } catch {
+    throw new RuleRepositoryError("ROOT_UNAVAILABLE", "授权目录已移动或无法读取。");
+  }
+}
+
+async function assertSafeDirectory(root: string, directory: string): Promise<void> {
+  try {
+    const [canonical, entry] = await Promise.all([realpath(directory), lstat(directory)]);
+    if (!entry.isDirectory() || entry.isSymbolicLink() || !isWithinRoot(root, canonical)) {
+      throw new RuleRepositoryError("PATH_OUTSIDE_ROOT", "目标目录不在授权根目录内。");
+    }
+  } catch (error) {
+    if (error instanceof RuleRepositoryError) throw error;
+    throw new RuleRepositoryError("PATH_OUTSIDE_ROOT", "目标目录无法安全验证。");
+  }
+}
+
+function summarize(rootId: string, id: string, relativePath: string, fileName: RuleSummary["fileName"], format: RuleFormat, content: string, directory: string): RuleSummary {
+  const metadata = summarizeRuleContent(format, content, path.basename(directory));
+  return {
+    schemaVersion: CONTRACT_SCHEMA_VERSION,
+    id,
+    rootId,
+    relativePath,
+    fileName,
+    format,
+    title: metadata.title,
+    summary: metadata.summary,
+    contentVersion: contentVersion(content),
+    toolStatus: getRuleToolStatus(format),
+  };
 }
 
 function compareRules(a: RuleSummary, b: RuleSummary): number {
