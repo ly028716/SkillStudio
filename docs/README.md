@@ -8,7 +8,8 @@
 2. [规则编辑与安全写入设计](superpowers/specs/2026-09-29-rule-editing-and-safe-write-design.md)：创建、显式保存、冲突恢复和文件系统边界。
 3. [规则安全写入实施计划](superpowers/plans/2026-09-29-rule-editing-and-safe-write.md)：契约、仓库、API、Web 与文档任务。
 4. [规则格式转换与确认同步设计](superpowers/specs/2026-09-29-rule-conversion-and-confirmed-sync-design.md)：转换映射、一次性预览、版本保护和同步记录。
-5. [开发说明](development.md)：本地启动、会话配对和规则写入边界。
+5. [规则转换与确认同步实施计划](superpowers/plans/2026-09-29-rule-conversion-and-confirmed-sync.md)：转换器、目标仓库、预览服务、HTTP 与 Web 任务。
+6. [开发说明](development.md)：本地启动、会话配对和规则写入边界。
 
 ## 历史规格与背景
 
