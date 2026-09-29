@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, realpath, rename, stat, unlink } from "node:fs/promises";
+import { link, lstat, mkdir, open, readdir, realpath, rename, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 
 import { CONTRACT_SCHEMA_VERSION, type CreateRuleRequest, type RuleDetail, type RuleFormat, type RuleRoot, type RuleScanIssue, type RuleScanResult, type RuleSummary, type RuleWriteConflict, type UpdateRuleRequest } from "@skillstudio/contracts";
@@ -32,8 +32,10 @@ export class RuleRepositoryError extends Error {
 export interface RuleRepositoryOptions {
   /** Test seam that runs after path validation and immediately before secure open. */
   beforeSecureOpenForTests?: (filePath: string) => void | Promise<void>;
-  /** Test seam for a failed target replacement after the temporary file is durable. */
+  /** Test seams around the final publish/replace operations. */
+  beforeSyncPublishForTests?: (tempPath: string, filePath: string) => void | Promise<void>;
   beforeSyncReplaceForTests?: (filePath: string) => void | Promise<void>;
+  replaceSyncTargetForTests?: typeof rename;
 }
 
 export interface SyncTargetSnapshot {
@@ -426,54 +428,53 @@ export class RuleRepository {
       const latest = await this.inspectSyncTarget(request.rootId, request.relativeDirectory, request.format);
       if (latest.contentVersion !== request.expectedVersion) throw syncTargetConflict(latest);
 
-      if (request.expectedVersion === null) {
-        let handle;
-        try {
-          handle = await open(filePath, "wx", 0o600);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-            throw new RuleRepositoryError("CONFLICT", "目标规则已创建，请重新预览。");
-          }
-          throw new RuleRepositoryError("PATH_OUTSIDE_ROOT", "无法在授权目录内创建规则文件。");
-        }
+      const tempPath = path.join(directory, `.skillstudio-${randomUUID()}.tmp`);
+      let tempCreated = false;
+      try {
+        const handle = await open(tempPath, "wx", 0o600);
+        tempCreated = true;
         try {
           await handle.writeFile(request.content, "utf8");
           await handle.sync();
-        } catch {
+        } finally {
           await handle.close();
-          await unlink(filePath).catch(() => undefined);
-          throw new RuleRepositoryError("ROOT_UNAVAILABLE", "规则文件未能完整写入。");
         }
-        await handle.close();
-      } else {
-        const tempPath = path.join(directory, `.skillstudio-${randomUUID()}.tmp`);
-        let tempCreated = false;
-        try {
-          const handle = await open(tempPath, "wx", 0o600);
-          tempCreated = true;
-          try {
-            await handle.writeFile(request.content, "utf8");
-            await handle.sync();
-          } finally {
-            await handle.close();
-          }
 
-          await assertRootAvailable(root);
-          let checkedParent = root;
-          for (const segment of segments) {
-            checkedParent = path.join(checkedParent, segment);
-            await assertSafeDirectory(root, checkedParent);
-          }
-          await this.options.beforeSyncReplaceForTests?.(filePath);
-          const beforeReplace = await this.inspectSyncTarget(request.rootId, request.relativeDirectory, request.format);
-          if (beforeReplace.contentVersion !== request.expectedVersion) throw syncTargetConflict(beforeReplace);
-          await rename(tempPath, filePath);
-          tempCreated = false;
-        } catch (error) {
-          if (tempCreated) await unlink(tempPath).catch(() => undefined);
-          if (error instanceof RuleRepositoryError) throw error;
-          throw new RuleRepositoryError("ROOT_UNAVAILABLE", "规则文件保存失败，原文件保持不变。");
+        await assertRootAvailable(root);
+        let checkedParent = root;
+        for (const segment of segments) {
+          checkedParent = path.join(checkedParent, segment);
+          await assertSafeDirectory(root, checkedParent);
         }
+        if (request.expectedVersion === null) {
+          await this.options.beforeSyncPublishForTests?.(tempPath, filePath);
+        } else {
+          await this.options.beforeSyncReplaceForTests?.(filePath);
+        }
+        const beforePublish = await this.inspectSyncTarget(request.rootId, request.relativeDirectory, request.format);
+        if (beforePublish.contentVersion !== request.expectedVersion) throw syncTargetConflict(beforePublish);
+
+        if (request.expectedVersion === null) {
+          try {
+            // A hard link publishes the complete durable bytes only if the
+            // destination name is still absent; rename would overwrite it.
+            await link(tempPath, filePath);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+              throw new RuleRepositoryError("CONFLICT", "目标规则已创建，请重新预览。");
+            }
+            throw error;
+          }
+          await unlink(tempPath);
+          tempCreated = false;
+        } else {
+          await (this.options.replaceSyncTargetForTests ?? rename)(tempPath, filePath);
+          tempCreated = false;
+        }
+      } catch (error) {
+        if (tempCreated) await unlink(tempPath).catch(() => undefined);
+        if (error instanceof RuleRepositoryError) throw error;
+        throw new RuleRepositoryError("ROOT_UNAVAILABLE", "规则文件保存失败，原文件保持不变。");
       }
 
       await assertRootAvailable(root);

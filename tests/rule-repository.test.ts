@@ -282,7 +282,10 @@ test("sync target rejects symbolic-link parents and files", async (t) => {
 test("oversized sync output and replacement failure retain the previous target", async (t) => {
   const root = await temporaryRoot(t);
   const file = await write(root, "project/AGENTS.md", "Original\n");
-  const repository = new RuleRepository({ beforeSyncReplaceForTests: () => { throw new Error("replacement failed"); } });
+  let replacementAttempted = false;
+  const repository = new RuleRepository({
+    replaceSyncTargetForTests: async () => { replacementAttempted = true; throw new Error("replacement failed"); },
+  });
   const scan = await repository.addRoot(root);
   const before = await repository.inspectSyncTarget(scan.root.id, "project", "agents");
   assert.ok(before.contentVersion);
@@ -293,8 +296,44 @@ test("oversized sync output and replacement failure retain the previous target",
   await assert.rejects(repository.writeSyncTarget({
     rootId: scan.root.id, relativeDirectory: "project", format: "agents", content: "Replacement\n", expectedVersion: before.contentVersion,
   }), (error: unknown) => error instanceof RuleRepositoryError && error.code === "ROOT_UNAVAILABLE");
+  assert.equal(replacementAttempted, true);
   assert.equal(await readFile(file, "utf8"), "Original\n");
   assert.deepEqual((await readdir(path.dirname(file))).sort(), ["AGENTS.md"]);
+});
+
+test("new sync target is published only after complete temporary content is written", async (t) => {
+  const root = await temporaryRoot(t);
+  let observedBeforePublish = false;
+  const repository = new RuleRepository({
+    beforeSyncPublishForTests: async (tempPath, targetPath) => {
+      assert.equal(await readFile(tempPath, "utf8"), "Complete converted content\n");
+      await assert.rejects(access(targetPath), { code: "ENOENT" });
+      observedBeforePublish = true;
+    },
+  });
+  const scan = await repository.addRoot(root);
+
+  const saved = await repository.writeSyncTarget({
+    rootId: scan.root.id, relativeDirectory: "project", format: "agents", content: "Complete converted content\n", expectedVersion: null,
+  });
+
+  assert.equal(observedBeforePublish, true);
+  assert.equal(await readFile(path.join(root, "project", "AGENTS.md"), "utf8"), saved.content);
+  assert.deepEqual((await readdir(path.join(root, "project"))).sort(), ["AGENTS.md"]);
+});
+
+test("new sync target refuses a file created at the final publication boundary", async (t) => {
+  const root = await temporaryRoot(t);
+  const repository = new RuleRepository({
+    beforeSyncPublishForTests: async (_tempPath, targetPath) => { await writeFile(targetPath, "External winner\n", "utf8"); },
+  });
+  const scan = await repository.addRoot(root);
+
+  await assert.rejects(repository.writeSyncTarget({
+    rootId: scan.root.id, relativeDirectory: "project", format: "agents", content: "Would overwrite\n", expectedVersion: null,
+  }), (error: unknown) => error instanceof RuleRepositoryError && error.code === "CONFLICT");
+  assert.equal(await readFile(path.join(root, "project", "AGENTS.md"), "utf8"), "External winner\n");
+  assert.deepEqual((await readdir(path.join(root, "project"))).sort(), ["AGENTS.md"]);
 });
 
 test("sync detects an external edit just before replacing the target", async (t) => {
