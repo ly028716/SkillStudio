@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import type { CreateRuleRequest, RuleDetail, RuleFormat, RuleRoot, RuleSummary, RuleWriteConflict, SyncRecord } from "@skillstudio/contracts";
 import { ConnectorUnavailableError, RuleWriteConflictError, RuleWriteRequestError, type ConnectorSessionClient } from "../../api/client.js";
@@ -38,6 +38,41 @@ export function loadSyncRecords(api: ConnectorSessionClient): Promise<SyncRecord
 
 export async function loadRuleDetail(api: ConnectorSessionClient, id: string): Promise<RuleDetailState> {
   try { return { status: "ready", detail: await api.getRule(id) }; } catch { return { status: "error" }; }
+}
+
+/** Shared by initial detail reads and explicit reloads; selection cancels older reads. */
+export function createRuleDetailLoader(api: ConnectorSessionClient) {
+  let generation = 0;
+  return {
+    invalidate() { generation++; },
+    async load(id: string, onDetail: (detail: RuleDetail) => void, onError?: () => void): Promise<void> {
+      const request = ++generation;
+      try {
+        const detail = await api.getRule(id);
+        if (request === generation) onDetail(detail);
+      } catch (error) {
+        if (request !== generation) return;
+        if (onError) onError(); else throw error;
+      }
+    },
+  };
+}
+
+/** One request generation for initial loading, retry and confirmation refresh. */
+export function createSyncRecordsLoader(api: ConnectorSessionClient, onRecords: (records: SyncRecord[]) => void, onError: (message: string) => void) {
+  let generation = 0;
+  return {
+    invalidate() { generation++; },
+    async refresh(): Promise<void> {
+      const request = ++generation;
+      try {
+        const records = await loadSyncRecords(api);
+        if (request === generation) { onRecords(records); onError(""); }
+      } catch {
+        if (request === generation) onError("无法读取同步记录，请检查本地 Connector 后重试。");
+      }
+    },
+  };
 }
 
 const formatLabel: Record<RuleFormat, string> = { skill: "SKILL.md", claude: "CLAUDE.md", agents: "AGENTS.md" };
@@ -84,15 +119,15 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
   const [lastSyncRecord, setLastSyncRecord] = useState<SyncRecord | null>(null);
   const [syncRecords, setSyncRecords] = useState<SyncRecord[] | null>(null);
   const [syncRecordsError, setSyncRecordsError] = useState("");
-  const syncRecordsRequest = useRef(0);
+  const detailLoader = useMemo(() => createRuleDetailLoader(api), [api]);
+  const syncRecordsLoader = useMemo(() => createSyncRecordsLoader(api, setSyncRecords, setSyncRecordsError), [api]);
 
   useEffect(() => {
-    let current = true;
-    if (selectedId === null || rules === null) { setDetailState({ status: "idle" }); return () => { current = false; }; }
+    if (selectedId === null || rules === null) { setDetailState({ status: "idle" }); return () => detailLoader.invalidate(); }
     setDetailState({ status: "loading" });
-    void loadRuleDetail(api, selectedId).then((next) => { if (current) setDetailState(next); });
-    return () => { current = false; };
-  }, [api, detailRequest, rules, selectedId]);
+    void detailLoader.load(selectedId, (detail) => setDetailState({ status: "ready", detail }), () => setDetailState({ status: "error" }));
+    return () => detailLoader.invalidate();
+  }, [detailLoader, detailRequest, rules, selectedId]);
 
   useEffect(() => {
     let current = true;
@@ -105,23 +140,14 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
 
   const paired = rules !== null;
   useEffect(() => {
-    if (!paired) { syncRecordsRequest.current++; setSyncRecords(null); return; }
-    let current = true;
-    const request = ++syncRecordsRequest.current;
+    if (!paired) { syncRecordsLoader.invalidate(); setSyncRecords(null); return; }
     setSyncRecordsError("");
-    void loadSyncRecords(api).then(
-      (records) => { if (current && request === syncRecordsRequest.current) setSyncRecords(records); },
-      () => { if (current && request === syncRecordsRequest.current) setSyncRecordsError("无法读取同步记录，请检查本地 Connector。"); },
-    );
-    return () => { current = false; };
-  }, [api, paired]);
+    void syncRecordsLoader.refresh();
+    return () => syncRecordsLoader.invalidate();
+  }, [syncRecordsLoader, paired]);
 
   function refreshSyncRecords() {
-    const request = ++syncRecordsRequest.current;
-    void loadSyncRecords(api).then(
-      (records) => { if (request === syncRecordsRequest.current) { setSyncRecords(records); setSyncRecordsError(""); } },
-      () => { if (request === syncRecordsRequest.current) setSyncRecordsError("无法刷新同步记录，请检查本地 Connector。"); },
-    );
+    void syncRecordsLoader.refresh();
   }
 
   const visibleRules = useMemo(() => filterRules(rules ?? [], filters), [rules, filters]);
@@ -130,7 +156,8 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
   async function pair() {
     const roots = rootInput.split(/[\r\n,;]/).map((root) => root.trim()).filter(Boolean);
     if (bootstrapToken.trim() === "" || roots.length === 0) { setPairingError(true); return; }
-    syncRecordsRequest.current++;
+    syncRecordsLoader.invalidate();
+    detailLoader.invalidate();
     setPairing(true); setPairingError(false); setRules(null); setSelectedId(null); setSyncOpen(false); setLastSyncRecord(null); setSyncRecords(null); setSyncRecordsError("");
     try { setRules(await pairAndLoadRules(api, bootstrapToken, roots)); setRoots(api.getRoots()); setBootstrapToken(""); } catch { setPairingError(true); } finally { setPairing(false); }
   }
@@ -139,6 +166,7 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
     if (id === selectedId) return;
     if (editing && detailState.status === "ready" && draft !== detailState.detail.content
       && !window.confirm("当前有未保存的草稿。切换规则会丢弃草稿，仍要继续吗？")) return;
+    detailLoader.invalidate();
     setSelectedId(id);
     setSyncOpen(false);
     setLastSyncRecord(null);
@@ -175,21 +203,17 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
 
   async function reloadDiskContent() {
     if (selectedId === null) return;
-    try {
-      const detail = await api.getRule(selectedId);
+    await detailLoader.load(selectedId, (detail) => {
       setDetailState({ status: "ready", detail });
       setDraft(detail.content);
       setConflict(null);
       setSaveError("");
-    } catch {
-      setSaveError("无法重新读取磁盘内容；当前草稿仍保留。");
-    }
+    }, () => setSaveError("无法重新读取磁盘内容；当前草稿仍保留。"));
   }
 
   async function reloadSourceForSync() {
     if (selectedId === null) throw new Error("未选中源规则");
-    const detail = await api.getRule(selectedId);
-    setDetailState({ status: "ready", detail });
+    await detailLoader.load(selectedId, (detail) => setDetailState({ status: "ready", detail }));
   }
 
   async function copyDraft() {
@@ -215,6 +239,7 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
       const created = await api.createRule(request);
       const { content: _content, ...summary } = created;
       setRules((current) => [...(current ?? []), summary].sort((a, b) => a.title.localeCompare(b.title) || a.relativePath.localeCompare(b.relativePath)));
+      detailLoader.invalidate();
       setSelectedId(created.id);
       setSyncOpen(false);
       setDetailState({ status: "ready", detail: created });
@@ -244,7 +269,7 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
       <div className="rules-layout"><div className="rule-list" aria-live="polite"><p className="rule-count">{visibleRules.length} 条规则</p>{visibleRules.length === 0 && <p className="empty-rules">没有匹配的规则。</p>}{visibleRules.map((rule) => <button key={rule.id} type="button" className={`rule-item ${selectedId === rule.id ? "selected" : ""}`} onClick={() => selectRule(rule.id)}><span className="rule-item-top"><strong>{rule.title}</strong><span className={`rule-status ${rule.toolStatus}`}>{ruleStatusLabel(rule.toolStatus)}</span></span><span className="rule-path">{rule.relativePath}</span><span className="rule-summary">{rule.summary}</span><span className="rule-tags"><span>{formatLabel[rule.format]}</span><span>根：{roots.find((root) => root.id === rule.rootId)?.path ?? rule.rootId}</span><span>指纹：{rule.contentVersion}</span></span></button>)}</div>
         <aside className="rule-detail" aria-label="规则详情">{detailState.status === "idle" && <div className="detail-empty"><p className="eyebrow">DETAIL</p><h2>选择一条规则</h2><p>选择文件查看原文，按需进入编辑并显式保存。</p></div>}{detailState.status === "loading" && <div className="detail-empty"><p className="eyebrow">DETAIL</p><h2>正在读取原文</h2><p>尚未对文件作出更改。</p></div>}{detailState.status === "error" && <div className="detail-empty"><p className="eyebrow">DETAIL UNAVAILABLE</p><h2>无法读取规则原文</h2><p>会话可能已过期，或规则已不可用。</p><button className="retry-button" type="button" onClick={() => setDetailRequest((value) => value + 1)}>重新读取</button></div>}{detailState.status === "ready" && <><div className="detail-title-row"><div><p className="eyebrow">{editing ? "EDIT SOURCE" : "LOCAL SOURCE"}</p><h2>{detailState.detail.title}</h2></div>{editing ? <div className="detail-actions"><button className="secondary-action" type="button" disabled={saving} onClick={() => { setEditing(false); setDraft(detailState.detail.content); setConflict(null); setSaveError(""); }}>取消编辑</button><button className="primary-action" type="button" disabled={saving || conflict !== null || draft === detailState.detail.content} onClick={() => void saveDraft(detailState.detail)}>{saving ? "正在保存…" : "保存"}</button></div> : <div className="detail-actions"><button className="secondary-action" type="button" onClick={() => beginEdit(detailState.detail)}>编辑</button><button className="secondary-action" type="button" onClick={() => setSyncOpen(true)}>转换 / 同步</button></div>}</div><dl className="rule-metadata"><dt>格式</dt><dd>{formatLabel[detailState.detail.format]}</dd><dt>路径</dt><dd>{detailState.detail.relativePath}</dd><dt>根目录</dt><dd>{roots.find((root) => root.id === detailState.detail.rootId)?.path ?? detailState.detail.rootId}</dd><dt>指纹</dt><dd>{detailState.detail.contentVersion}</dd><dt>工具状态</dt><dd>{ruleStatusLabel(detailState.detail.toolStatus)}</dd></dl>{editing ? <><textarea className="rule-source" value={draft} onChange={(event) => { setDraft(event.target.value); setSaveError(""); }} aria-label={`${detailState.detail.title} 编辑内容`} /><p className="draft-status">{draft === detailState.detail.content ? "没有未保存的修改" : "草稿尚未保存"}</p>{conflict && <section className="conflict-panel" role="alert"><h3>磁盘文件已变化</h3><p>保存时发现文件版本已更新。你的草稿仍保留；可重新载入磁盘内容，或复制草稿后自行处理。</p><div className="detail-actions"><button className="secondary-action" type="button" onClick={() => void reloadDiskContent()}>重新载入磁盘内容</button><button className="secondary-action" type="button" onClick={() => void copyDraft()}>{copiedDraft ? "已复制草稿" : "复制草稿"}</button></div><p className="disk-version">磁盘版本：{conflict.contentVersion}</p></section>}{saveError && <p className="write-error" role="alert">{saveError}</p>}</> : <textarea className="rule-source" value={detailState.detail.content} readOnly aria-label={`${detailState.detail.title} 原文`} />}{syncOpen && !editing && <SyncPreviewPanel key={detailState.detail.id} api={api} source={detailState.detail} roots={roots} onCancel={() => setSyncOpen(false)} onComplete={(record) => { setLastSyncRecord(record); setSyncOpen(false); void api.getRules().then(setRules, () => undefined); }} onReloadSource={reloadSourceForSync} onConfirmSettled={refreshSyncRecords} />}</>}</aside>
       </div>
-      {syncRecordsError && <p className="write-error" role="alert">{syncRecordsError}</p>}
+      {syncRecordsError && <div><p className="write-error" role="alert">{syncRecordsError}</p><button className="retry-button" type="button" onClick={refreshSyncRecords}>重试读取同步记录</button></div>}
       {syncRecords && <SyncRecordsView records={syncRecords} />}</>}
   </section>;
 }

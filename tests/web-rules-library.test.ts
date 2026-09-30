@@ -318,3 +318,91 @@ test("successful confirmation reports created and source reload failure is visib
   await harness.actions.confirm();
   assert.deepEqual(harness.calls, ["preview", "reload", "confirm", "complete"]);
 });
+
+test("Skill to Skill preview needs no new metadata and omits it from the request", async () => {
+  let request: unknown;
+  let state = syncPanel.initialSyncPreviewState();
+  const source = { ...rules[0]!, content: "---\nname: Review\ndescription: Existing\n---\nBody" };
+  const api = { createSyncPreview: async (input: unknown) => { request = input; return preview; } } as ConnectorSessionClient;
+  const actions = syncPanel.createSyncActions({ api, source,
+    getForm: () => ({ rootId: "workspace-a", directory: "copy", format: "skill", skillName: "", skillDescription: "" }),
+    getState: () => state, dispatch: (action) => { state = syncPanel.syncPreviewReducer(state, action); },
+    onComplete: () => undefined, onCancel: () => undefined });
+  await actions.createPreview();
+  assert.deepEqual(request, { sourceRuleId: "skill-rule", sourceVersion: "sha256:review", targetRootId: "workspace-a", targetDirectory: "copy", targetFormat: "skill" });
+  assert.equal(state.preview?.previewId, preview.previewId);
+  const markup = renderToStaticMarkup(createElement(syncPanel.SyncPreviewPanel, { api, source, roots: [{ id: "workspace-a", path: "/rules" }], onComplete: () => undefined, onCancel: () => undefined }));
+  assert.doesNotMatch(markup, /Skill 名称（必填）|Skill 描述（必填）/);
+  assert.match(markup, /生成预览/);
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+test("page detail reload cannot overwrite a newer selection or show a stale failure", async () => {
+  const factory = (library as Record<string, unknown>).createRuleDetailLoader as (api: ConnectorSessionClient) => { invalidate(): void; load(id: string, onDetail: (detail: RuleDetail) => void, onError?: () => void): Promise<void> };
+  assert.equal(typeof factory, "function");
+  const old = deferred<RuleDetail>();
+  const newer = { ...rules[1]!, content: "B content" };
+  const api = { getRule: async (id: string) => id === rules[0]!.id ? old.promise : newer } as ConnectorSessionClient;
+  const loader = factory(api);
+  let detail: RuleDetail | undefined;
+  let errors = 0;
+  const pending = loader.load(rules[0]!.id, (value) => { detail = value; }, () => { errors++; });
+  loader.invalidate(); // The page selection event invalidates before its next effect runs.
+  await loader.load(newer.id, (value) => { detail = value; });
+  old.resolve({ ...rules[0]!, content: "A content" });
+  await pending;
+  assert.equal(detail?.id, "agents-rule");
+  assert.equal(detail?.content, "B content");
+  const stale = deferred<RuleDetail>();
+  const failedLoader = factory({ getRule: () => stale.promise } as unknown as ConnectorSessionClient);
+  const failed = failedLoader.load("skill-rule", (value) => { detail = value; }, () => { errors++; });
+  failedLoader.invalidate();
+  stale.reject(new Error("late A failure"));
+  await failed;
+  assert.equal(errors, 0);
+});
+
+test("page records recover from initial failure and refresh after successful confirmation", async () => {
+  const factory = (library as Record<string, unknown>).createSyncRecordsLoader as (api: ConnectorSessionClient, onRecords: (records: SyncRecord[]) => void, onError: (message: string) => void) => { refresh(): Promise<void>; invalidate(): void };
+  assert.equal(typeof factory, "function");
+  let records: SyncRecord[] | null = null;
+  let error = "";
+  let reads = 0;
+  const record: SyncRecord = { id: "record-1", time: "2026-09-30T00:00:00Z", source: preview.source, target: { rootId: "workspace-a", relativePath: "target/CLAUDE.md", format: "claude" }, status: "created" };
+  let confirmed = false;
+  const api = { getSyncRecords: async () => { if (++reads === 1) throw new Error("offline"); return confirmed ? [record] : []; },
+    createSyncPreview: async () => preview, confirmSync: async () => { confirmed = true; return record; } } as ConnectorSessionClient;
+  const loader = factory(api, (value) => { records = value; }, (value) => { error = value; });
+  await loader.refresh();
+  assert.match(error, /同步记录/);
+  assert.equal(records, null);
+  await loader.refresh(); // Same operation is bound to the page retry control.
+  assert.deepEqual(records, []);
+  assert.equal(error, "");
+  const harness = syncActionHarness(api, () => { void loader.refresh(); });
+  await harness.actions.createPreview();
+  await harness.actions.confirm();
+  assert.deepEqual(records, [record]);
+});
+
+test("page records ignore an old request that resolves after a newer refresh", async () => {
+  const factory = (library as Record<string, unknown>).createSyncRecordsLoader as (api: ConnectorSessionClient, onRecords: (records: SyncRecord[]) => void, onError: (message: string) => void) => { refresh(): Promise<void>; invalidate(): void };
+  assert.equal(typeof factory, "function");
+  const old = deferred<SyncRecord[]>();
+  let reads = 0;
+  let records: SyncRecord[] | null = null;
+  const newest: SyncRecord = { id: "newest", time: "2026-09-30T00:00:00Z", source: preview.source, target: { rootId: "workspace-a", relativePath: "target/CLAUDE.md", format: "claude" }, status: "updated" };
+  const loader = factory({ getSyncRecords: () => ++reads === 1 ? old.promise : Promise.resolve([newest]) } as unknown as ConnectorSessionClient,
+    (value) => { records = value; }, () => undefined);
+  const pending = loader.refresh();
+  await loader.refresh();
+  old.resolve([]);
+  await pending;
+  assert.deepEqual(records, [newest]);
+});

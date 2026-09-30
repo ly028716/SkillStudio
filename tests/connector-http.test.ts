@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
@@ -593,9 +594,14 @@ test("sync binds previews to sessions, reauthorizes roots on confirm and redacts
       assert.equal(foreign.status, 404);
 
       const revokedId = await create();
+      const getRule = rules.getRule.bind(rules);
+      let confirmSourceReads = 0;
+      rules.getRule = async (id) => { confirmSourceReads++; return getRule(id); };
       allowedRoots.clear();
       const revoked = await postSync(baseUrl, `/api/sync/previews/${revokedId}/confirm`, { previewId: revokedId });
       assert.equal(revoked.status, 403);
+      assert.equal(confirmSourceReads, 0, "revoked source root must be rejected before reading its body");
+      rules.getRule = getRule;
       allowedRoots.add(source.rootId);
 
       const conflictId = await create();
@@ -607,6 +613,7 @@ test("sync binds previews to sessions, reauthorizes roots on confirm and redacts
       const body = await conflict.text();
       assert.equal(body.includes("SECRET CONFLICT CONTENT"), false);
       assert.equal((JSON.parse(body) as { code: string }).code, "CONFLICT");
+      assert.equal((JSON.parse(body) as { currentVersion: string }).currentVersion, createHash("sha256").update("SECRET CONFLICT CONTENT").digest("hex"));
       assert.equal(await readFile(path.join(rootPath, "synced", "AGENTS.md"), "utf8"), "SECRET CONFLICT CONTENT");
     }, syncSessionOptions(rules, allowedRoots));
   });

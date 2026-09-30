@@ -28,7 +28,9 @@ function parseScalar(raw: string): string | null {
     const parsed = value.slice(1, -1).replace(/''/g, "'");
     return validMetadata(parsed) ? parsed : null;
   }
-  if (/^[#\[\]{},&*!|>'"%@`]/.test(value) || /:\s|\s#/.test(value) || /^(?:null|~|true|false|yes|no|on|off|[-+]?\d+(?:\.\d+)?)$/i.test(value)) return null;
+  // Accept only a conservative plain-string subset; ambiguous YAML values
+  // (numbers, timestamps, indicators, collections) must be explicitly quoted.
+  if (!/^[\p{L}_][\p{L}\p{N}_ .-]*$/u.test(value) || /^(?:null|true|false|yes|no|y|n|on|off)$/i.test(value)) return null;
   return value;
 }
 
@@ -37,9 +39,7 @@ function validMetadata(value: string): boolean {
 }
 
 function serializeScalar(value: string): string {
-  return /^[\p{L}\p{N}_][\p{L}\p{N}_ .-]*$/u.test(value) &&
-    !/^(?:null|true|false|yes|no|on|off|[-+]?\d+(?:\.\d+)?)$/i.test(value)
-    ? value : JSON.stringify(value);
+  return JSON.stringify(value);
 }
 
 function readSkill(content: string): { metadata: SkillMetadata; body: string; newline: string; warnings: ConversionWarning[] } | ConversionResult {

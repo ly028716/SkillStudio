@@ -110,10 +110,11 @@ export function createSyncActions({ api, source, getForm, getState, dispatch, on
     formChanged() { if (currentState.busy === null) emit({ type: "formChanged" }); },
     async createPreview() {
       const form = getForm();
-      if (currentState.busy !== null || !form.rootId || (form.format === "skill" && (!form.skillName.trim() || !form.skillDescription.trim()))) return;
+      const needsMetadata = form.format === "skill" && source.format !== "skill";
+      if (currentState.busy !== null || !form.rootId || (needsMetadata && (!form.skillName.trim() || !form.skillDescription.trim()))) return;
       const request: CreateSyncPreviewRequest = { sourceRuleId: source.id, sourceVersion: source.contentVersion,
         targetRootId: form.rootId, targetDirectory: form.directory, targetFormat: form.format,
-        ...(form.format === "skill" ? { skillMetadata: { name: form.skillName.trim(), description: form.skillDescription.trim() } } : {}) };
+        ...(needsMetadata ? { skillMetadata: { name: form.skillName.trim(), description: form.skillDescription.trim() } } : {}) };
       emit({ type: "previewStarted" });
       try { emit({ type: "previewSucceeded", preview: await api.createSyncPreview(request) }); }
       catch (failure) {
@@ -190,13 +191,14 @@ export function SyncPreviewPanel({ api, source, roots, onComplete, onCancel, onR
   }, [preview]);
 
   function changeForm(update: () => void) { if (busy !== null) return; update(); actions.formChanged(); }
+  const needsMetadata = format === "skill" && source.format !== "skill";
 
   return <section className="sync-panel" aria-label="转换或同步规则">
     <div className="create-panel-heading"><div><p className="eyebrow">RULE SYNC</p><h2>转换 / 同步规则</h2></div><button className="secondary-action" type="button" onClick={actions.cancel} disabled={busy !== null}>取消</button></div>
     <p className="sync-source">源：{source.relativePath} · {formatLabel[source.format]} · {source.contentVersion}</p>
     <div className="sync-fields"><label>授权目标根目录<select value={rootId} onChange={(event) => changeForm(() => setRootId(event.target.value))}>{roots.map((root) => <option key={root.id} value={root.id}>{root.path}</option>)}</select></label><label>根内相对目录<input value={directory} onChange={(event) => changeForm(() => setDirectory(event.target.value))} /></label><label>目标格式<select value={format} onChange={(event) => changeForm(() => setFormat(event.target.value as RuleFormat))}>{(Object.keys(formatLabel) as RuleFormat[]).map((item) => <option key={item} value={item}>{formatLabel[item]}</option>)}</select></label></div>
-    {format === "skill" && <div className="sync-fields sync-skill-fields"><label>Skill 名称（必填）<input value={skillName} onChange={(event) => changeForm(() => setSkillName(event.target.value))} /></label><label>Skill 描述（必填）<input value={skillDescription} onChange={(event) => changeForm(() => setSkillDescription(event.target.value))} /></label></div>}
-    <button type="button" className="secondary-action" disabled={busy !== null || !rootId || (format === "skill" && (!skillName.trim() || !skillDescription.trim()))} onClick={() => void actions.createPreview()}>{busy === "preview" ? "正在生成预览…" : "生成预览"}</button>
+    {needsMetadata && <div className="sync-fields sync-skill-fields"><label>Skill 名称（必填）<input value={skillName} onChange={(event) => changeForm(() => setSkillName(event.target.value))} /></label><label>Skill 描述（必填）<input value={skillDescription} onChange={(event) => changeForm(() => setSkillDescription(event.target.value))} /></label></div>}
+    <button type="button" className="secondary-action" disabled={busy !== null || !rootId || (needsMetadata && (!skillName.trim() || !skillDescription.trim()))} onClick={() => void actions.createPreview()}>{busy === "preview" ? "正在生成预览…" : "生成预览"}</button>
     {error && <p className="write-error" role="alert">{error}</p>}
     {stale && record === null && onReloadSource && <button type="button" className="secondary-action" disabled={busy !== null} onClick={() => void actions.reloadSource()}>重新读取源规则</button>}
     {record && <p className="sync-outcome" role="status">{syncOutcomeLabel(record.status)}</p>}

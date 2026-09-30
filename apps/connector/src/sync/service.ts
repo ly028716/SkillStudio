@@ -9,7 +9,7 @@ const MAX_BYTES = 1024 * 1024;
 type ErrorCode = "INVALID_REQUEST" | "NOT_FOUND" | "UNAUTHORIZED" | "CONFLICT" | "PREVIEW_EXPIRED" | "LIMIT_EXCEEDED" | "ALREADY_EXISTS" | "PATH_OUTSIDE_ROOT" | "ROOT_UNAVAILABLE" | "UNSUPPORTED_FILESYSTEM" | "FAILED";
 
 export class RuleSyncServiceError extends Error {
-  constructor(readonly code: ErrorCode, message: string) { super(message); this.name = "RuleSyncServiceError"; }
+  constructor(readonly code: ErrorCode, message: string, readonly currentVersion?: string | null) { super(message); this.name = "RuleSyncServiceError"; }
 }
 
 interface StoredPreview { sessionId: string; expiresAt: number; preview: SyncPreview; evictionTimer?: NodeJS.Timeout }
@@ -24,7 +24,7 @@ function samePath(a: string, b: string): boolean {
 
 function asSyncError(error: unknown): RuleSyncServiceError {
   if (error instanceof RuleSyncServiceError) return error;
-  if (error instanceof RuleRepositoryError) return new RuleSyncServiceError(error.code, error.message);
+  if (error instanceof RuleRepositoryError) return new RuleSyncServiceError(error.code, error.message, error.current?.contentVersion);
   return new RuleSyncServiceError("FAILED", "同步失败，请重新预览后重试。");
 }
 
@@ -50,7 +50,7 @@ export class RuleSyncService {
     }
     try {
       const source = await this.repository.getRule(request.sourceRuleId);
-      if (source.contentVersion !== request.sourceVersion) throw new RuleSyncServiceError("CONFLICT", "源规则已变化，请重新预览。");
+      if (source.contentVersion !== request.sourceVersion) throw new RuleSyncServiceError("CONFLICT", "源规则已变化，请重新预览。", source.contentVersion);
       const conversion = convertRule(source.format, source.content, request.targetFormat, request.skillMetadata);
       if (Buffer.byteLength(conversion.content, "utf8") > MAX_BYTES) throw new RuleSyncServiceError("LIMIT_EXCEEDED", "转换结果超过 1 MiB 规则上限。");
       const target = await this.repository.inspectSyncTarget(request.targetRootId, request.targetDirectory, request.targetFormat);
@@ -106,12 +106,12 @@ export class RuleSyncService {
       }
       const source = await this.repository.getRule(preview.source.id);
       if (source.rootId !== preview.source.rootId || source.contentVersion !== preview.source.version) {
-        throw new RuleSyncServiceError("CONFLICT", "源规则已变化，请重新预览。");
+        throw new RuleSyncServiceError("CONFLICT", "源规则已变化，请重新预览。", source.contentVersion);
       }
       const target = await this.repository.inspectSyncTarget(preview.target.rootId, preview.target.directory, preview.target.format);
       if (target.contentVersion !== preview.target.contentVersion || target.relativePath !== preview.target.relativePath ||
         !samePath(target.absolutePath, preview.target.absolutePath)) {
-        throw new RuleSyncServiceError("CONFLICT", "目标规则已变化，请重新预览。");
+        throw new RuleSyncServiceError("CONFLICT", "目标规则已变化，请重新预览。", target.contentVersion);
       }
       const sourceRoot = this.repository.listRoots().find((root) => root.id === source.rootId);
       if (!sourceRoot || samePath(path.join(sourceRoot.path, ...source.relativePath.split("/")), target.absolutePath)) {

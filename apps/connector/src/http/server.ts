@@ -159,7 +159,9 @@ function writeSyncError(response: import("node:http").ServerResponse, requestId:
           : code === "LIMIT_EXCEEDED" ? 413
             : code === "UNSUPPORTED_FILESYSTEM" ? 422
               : code === "INVALID_REQUEST" ? 400 : 500;
-  writeJson(response, status, { code, message: SYNC_ERROR_MESSAGES[code], requestId });
+  writeJson(response, status, { code, message: SYNC_ERROR_MESSAGES[code], requestId,
+    ...(code === "CONFLICT" && error instanceof RuleSyncServiceError && error.currentVersion !== undefined
+      ? { currentVersion: error.currentVersion } : {}) });
 }
 
 function writeRuleError(response: import("node:http").ServerResponse, requestId: string, error: unknown): void {

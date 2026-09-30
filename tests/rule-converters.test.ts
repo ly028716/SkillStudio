@@ -29,7 +29,7 @@ test("reports every unmapped Skill frontmatter field", () => {
 test("requires explicit metadata when converting an instruction to Skill", () => {
   const source = "# Existing\n\nDo work.\n";
   const result = convertRule("agents", source, "skill", { name: "Review", description: "Careful review" });
-  assert.equal(result.content, "---\nname: Review\ndescription: Careful review\n---\n" + source);
+  assert.equal(result.content, '---\nname: "Review"\ndescription: "Careful review"\n---\n' + source);
   assert.equal(result.canConfirm, true);
   assert.equal(convertRule("agents", source, "skill").canConfirm, false);
   assert.equal(convertRule("agents", source, "skill", { name: "Review", description: "" }).canConfirm, false);
@@ -38,6 +38,24 @@ test("requires explicit metadata when converting an instruction to Skill", () =>
 test("quotes Skill metadata as stable YAML scalars", () => {
   const result = convertRule("claude", "Body", "skill", { name: "a: b", description: "# value" });
   assert.equal(result.content, '---\nname: "a: b"\ndescription: "# value"\n---\nBody');
+});
+
+test("preserves scalar metadata as strings across YAML implicit numeric boundaries", () => {
+  for (const value of ["0x10", "1e3", "- item", "01", ".inf", "null", "y", "N"]) {
+    const emitted = convertRule("agents", "Body", "skill", { name: value, description: value });
+    assert.equal(emitted.canConfirm, true, `metadata ${value} should serialize safely`);
+    assert.equal(emitted.content, `---\nname: "${value}"\ndescription: "${value}"\n---\nBody`);
+    const parsed = convertRule("skill", emitted.content, "agents");
+    assert.equal(parsed.canConfirm, true);
+    assert.equal(parsed.content, `# ${value}\n\n${value}\n\nBody`);
+  }
+});
+
+test("blocks unquoted YAML numeric and sequence-looking metadata", () => {
+  for (const value of ["0x10", "0o10", "0b11", "1e3", "- item", "? item", ": item", ".inf", ".NaN", "01", "12:20", "2026-09-30", "y", "N"]) {
+    const parsed = convertRule("skill", `---\nname: ${value}\ndescription: Safe text\n---\nBody`, "agents");
+    assert.equal(parsed.canConfirm, false, `unquoted ${value} must not be treated as a reliable string`);
+  }
 });
 
 test("blocks malformed or ambiguous Skill frontmatter", () => {

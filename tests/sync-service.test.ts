@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
 import os from "node:os";
@@ -6,14 +7,14 @@ import path from "node:path";
 import test from "node:test";
 
 import { RuleSessionStore } from "../apps/connector/src/auth/sessions.js";
-import { RuleRepository } from "../apps/connector/src/rules/repository.js";
+import { RuleRepository, type RuleRepositoryOptions } from "../apps/connector/src/rules/repository.js";
 import { RuleSyncService, RuleSyncServiceError } from "../apps/connector/src/sync/service.js";
 
-async function setup(t: test.TestContext) {
+async function setup(t: test.TestContext, options?: RuleRepositoryOptions) {
   const root = await mkdtemp(path.join(os.tmpdir(), "skillstudio-sync-"));
   t.after(async () => rm(root, { recursive: true, force: true }));
   await writeFile(path.join(root, "AGENTS.md"), "source secret\n", "utf8");
-  const repository = new RuleRepository();
+  const repository = new RuleRepository(options);
   const scan = await repository.addRoot(root);
   const source = scan.rules[0]!;
   let now = Date.parse("2026-09-29T00:00:00.000Z");
@@ -105,16 +106,43 @@ test("source and target edits after preview yield conflict records without writi
   const { root, repository, service, request, rootId } = await setup(t);
   const sourcePreview = await service.createPreview("session-a", request);
   await writeFile(path.join(root, "AGENTS.md"), "changed source\n", "utf8");
-  await assert.rejects(service.confirm("session-a", sourcePreview.previewId, () => true), isCode("CONFLICT"));
+  await assert.rejects(service.confirm("session-a", sourcePreview.previewId, () => true), (error: unknown) => {
+    assert.ok(error instanceof RuleSyncServiceError);
+    assert.equal(error.code, "CONFLICT");
+    assert.equal((error as RuleSyncServiceError & { currentVersion: string }).currentVersion, createHash("sha256").update("changed source\n").digest("hex"));
+    assert.equal(JSON.stringify(error).includes("changed source"), false);
+    return true;
+  });
   await assert.rejects(readFile(path.join(root, "target", "CLAUDE.md")), { code: "ENOENT" });
 
   const source = await repository.getRule(request.sourceRuleId);
   const targetPreview = await service.createPreview("session-a", { ...request, sourceVersion: source.contentVersion });
   await repository.writeSyncTarget({ rootId, relativeDirectory: "target", format: "claude", content: "external target secret\n", expectedVersion: null });
-  await assert.rejects(service.confirm("session-a", targetPreview.previewId, () => true), isCode("CONFLICT"));
+  await assert.rejects(service.confirm("session-a", targetPreview.previewId, () => true), (error: unknown) => {
+    assert.ok(error instanceof RuleSyncServiceError);
+    assert.equal(error.code, "CONFLICT");
+    assert.equal((error as RuleSyncServiceError & { currentVersion: string }).currentVersion, createHash("sha256").update("external target secret\n").digest("hex"));
+    assert.equal(JSON.stringify(error).includes("external target secret"), false);
+    return true;
+  });
   assert.equal(await readFile(path.join(root, "target", "CLAUDE.md"), "utf8"), "external target secret\n");
   assert.deepEqual(service.listRecords("session-a").map((record) => record.status), ["conflict", "conflict"]);
   assert.equal(JSON.stringify(service.listRecords("session-a")).includes("secret"), false);
+});
+
+test("repository write conflicts preserve only current version at the service boundary", async (t) => {
+  const { root, service, request } = await setup(t, {
+    beforeSyncPublishForTests: async (_temp, filePath) => { await writeFile(filePath, "SECRET boundary body", "utf8"); },
+  });
+  const preview = await service.createPreview("session-a", request);
+  await assert.rejects(service.confirm("session-a", preview.previewId, () => true), (error: unknown) => {
+    assert.ok(error instanceof RuleSyncServiceError);
+    assert.equal(error.code, "CONFLICT");
+    assert.equal((error as RuleSyncServiceError & { currentVersion: string }).currentVersion, createHash("sha256").update("SECRET boundary body").digest("hex"));
+    assert.equal(JSON.stringify(error).includes("SECRET boundary body"), false);
+    return true;
+  });
+  assert.equal(await readFile(path.join(root, "target", "CLAUDE.md"), "utf8"), "SECRET boundary body");
 });
 
 test("unchanged targets are not rewritten and records keep only the newest 100 per session", async (t) => {
