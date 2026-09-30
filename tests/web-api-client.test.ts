@@ -6,7 +6,7 @@ import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import type { CapabilityFact, HarnessReport, RuleDetail, RuleSummary } from "@skillstudio/contracts";
+import type { CapabilityFact, CreateSyncPreviewRequest, HarnessReport, RuleDetail, RuleSummary, SyncPreview, SyncRecord } from "@skillstudio/contracts";
 import * as client from "../apps/web/src/api/client.js";
 import * as statusScreen from "../apps/web/src/App.js";
 import { createConnectorServer } from "../apps/connector/src/http/server.js";
@@ -77,6 +77,9 @@ const rules: RuleSummary[] = [{
   toolStatus: "generic",
 }];
 const rule: RuleDetail = { ...rules[0]!, content: "# Review rules\n\nUse review checklists." };
+const syncRequest: CreateSyncPreviewRequest = { sourceRuleId: rule.id, sourceVersion: rule.contentVersion, targetRootId: "root-123", targetDirectory: "target", targetFormat: "skill", skillMetadata: { name: "review", description: "Review changes" } };
+const syncPreview: SyncPreview = { schemaVersion: "2026-09-10", previewId: "preview-123", expiresAt: "2026-09-10T12:05:00.000Z", source: { id: rule.id, rootId: rule.rootId, path: rule.relativePath, format: rule.format, version: rule.contentVersion, title: rule.title }, target: { rootId: "root-123", directory: "target", relativePath: "target/SKILL.md", absolutePath: "C:\\rules\\target\\SKILL.md", format: "skill", state: "missing", contentVersion: null, currentContent: null }, content: "---\nname: review\ndescription: Review changes\n---\n", warnings: [], canConfirm: true };
+const syncRecord: SyncRecord = { id: "record-123", time: checkedAt, source: syncPreview.source, target: { rootId: "root-123", relativePath: "target/SKILL.md", format: "skill" }, status: "created" };
 
 function response(body: unknown, ok = true): Response {
   return {
@@ -285,4 +288,34 @@ test("renders the display-only loading state before Connector results arrive", (
 
   assert.match(markup, /正在读取本地发现证据/);
   assert.doesNotMatch(markup, /API.?key|开始执行|运行 Harness/i);
+});
+
+test("sync client sends paired Bearer requests and confirms with previewId only", async () => {
+  const requests: { url: string; init: RequestInit | undefined }[] = [];
+  const responses = [{ sessionToken: "session-secret", roots: [{ schemaVersion: "2026-09-10", id: "root-123", path: "C:\\rules" }] }, syncPreview, syncRecord, [syncRecord]];
+  const api = client.createConnectorSessionClient(async (input, init) => {
+    requests.push({ url: String(input), init });
+    return response({ schemaVersion: "2026-09-10", requestId: "request-123", data: responses.shift() });
+  }, "http://127.0.0.1:4317");
+  await api.bootstrap("bootstrap-token", ["C:\\rules"]);
+  assert.deepEqual(await api.createSyncPreview(syncRequest), syncPreview);
+  assert.deepEqual(await api.confirmSync(syncPreview.previewId), syncRecord);
+  assert.deepEqual(await api.getSyncRecords(), [syncRecord]);
+  assert.equal(requests[1]?.url, "http://127.0.0.1:4317/api/sync/previews");
+  assert.equal(requests[2]?.url, "http://127.0.0.1:4317/api/sync/previews/preview-123/confirm");
+  assert.equal(requests[3]?.url, "http://127.0.0.1:4317/api/sync/records");
+  assert.deepEqual(JSON.parse(String(requests[1]?.init?.body)), syncRequest);
+  assert.deepEqual(JSON.parse(String(requests[2]?.init?.body)), { previewId: "preview-123" });
+  for (const request of requests.slice(1)) assert.equal((request.init?.headers as Record<string, string>).Authorization, "Bearer session-secret");
+});
+
+test("sync client rejects malformed responses and preserves distinct service errors", async () => {
+  for (const badData of [{ ...syncPreview, canConfirm: "yes" }, { ...syncPreview, expiresAt: "invalid" }, { ...syncPreview, warnings: [{ kind: "other", message: "bad" }] }]) {
+    const api = client.createConnectorSessionClient(async () => response({ schemaVersion: "2026-09-10", requestId: "request-123", data: badData }), "");
+    await assert.rejects(api.createSyncPreview(syncRequest), client.ConnectorUnavailableError);
+  }
+  for (const code of ["CONFLICT", "PREVIEW_EXPIRED", "UNAUTHORIZED"] ) {
+    const api = client.createConnectorSessionClient(async () => ({ ...response({ code, message: code }, false), status: code === "PREVIEW_EXPIRED" ? 410 : 409 }), "");
+    await assert.rejects(api.confirmSync("preview-123"), (error: unknown) => error instanceof client.SyncRequestError && error.code === code);
+  }
 });

@@ -2,6 +2,7 @@ import {
   CONTRACT_SCHEMA_VERSION,
   type ApiEnvelope,
   type CapabilityFact,
+  type CreateSyncPreviewRequest,
   type CreateRuleRequest,
   type HarnessReport,
   type RuleDetail,
@@ -9,6 +10,9 @@ import {
   type RuleRoot,
   type RuleSummary,
   type RuleWriteConflict,
+  type SyncPreview,
+  type SyncRecord,
+  type SyncSource,
   type ToolAdapterCapability,
   type ToolAdapterCapabilityKey,
   type ToolAdapterCapabilityStatus,
@@ -56,6 +60,13 @@ export class RuleWriteRequestError extends Error {
   constructor(readonly code: string, message: string) {
     super(message);
     this.name = "RuleWriteRequestError";
+  }
+}
+
+export class SyncRequestError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+    this.name = "SyncRequestError";
   }
 }
 
@@ -161,6 +172,40 @@ function isRuleRoot(value: unknown): value is RuleRoot {
     && value.schemaVersion === CONTRACT_SCHEMA_VERSION
     && typeof value.id === "string"
     && typeof value.path === "string";
+}
+
+function isSyncSource(value: unknown): value is SyncSource {
+  return isRecord(value) && typeof value.id === "string" && typeof value.rootId === "string"
+    && typeof value.path === "string" && typeof value.format === "string" && ruleFormats.has(value.format as RuleFormat)
+    && typeof value.version === "string" && typeof value.title === "string";
+}
+
+function isSyncPreview(value: unknown): value is SyncPreview {
+  if (!isRecord(value) || !isRecord(value.target)) return false;
+  const target = value.target;
+  return value.schemaVersion === CONTRACT_SCHEMA_VERSION && typeof value.previewId === "string"
+    && typeof value.expiresAt === "string" && Number.isFinite(Date.parse(value.expiresAt)) && isSyncSource(value.source)
+    && typeof target.rootId === "string" && typeof target.directory === "string"
+    && typeof target.relativePath === "string" && typeof target.absolutePath === "string"
+    && typeof target.format === "string" && ruleFormats.has(target.format as RuleFormat)
+    && (target.state === "missing" || target.state === "existing" || target.state === "unchanged")
+    && (target.contentVersion === null || typeof target.contentVersion === "string")
+    && (target.currentContent === null || typeof target.currentContent === "string")
+    && typeof value.content === "string" && typeof value.canConfirm === "boolean"
+    && Array.isArray(value.warnings) && value.warnings.every((warning: unknown) => isRecord(warning)
+      && (warning.kind === "host_semantics" || warning.kind === "unmapped_field" || warning.kind === "blocking")
+      && typeof warning.message === "string" && (warning.field === undefined || typeof warning.field === "string"));
+}
+
+const syncStatuses = new Set<SyncRecord["status"]>(["created", "updated", "unchanged", "conflict", "failed"]);
+function isSyncRecord(value: unknown): value is SyncRecord {
+  if (!isRecord(value) || !isRecord(value.target)) return false;
+  return typeof value.id === "string" && typeof value.time === "string" && isSyncSource(value.source)
+    && typeof value.target.rootId === "string" && typeof value.target.relativePath === "string"
+    && typeof value.target.format === "string" && ruleFormats.has(value.target.format as RuleFormat)
+    && typeof value.status === "string" && syncStatuses.has(value.status as SyncRecord["status"])
+    && (value.errorCode === undefined || typeof value.errorCode === "string")
+    && (value.reason === undefined || typeof value.reason === "string");
 }
 
 function isEnvelope(value: unknown): value is ApiEnvelope<unknown> {
@@ -283,6 +328,9 @@ export interface ConnectorSessionClient {
   getRule(id: string): Promise<RuleDetail>;
   createRule(request: CreateRuleRequest): Promise<RuleDetail>;
   updateRule(id: string, request: UpdateRuleRequest): Promise<RuleDetail>;
+  createSyncPreview(request: CreateSyncPreviewRequest): Promise<SyncPreview>;
+  confirmSync(previewId: string): Promise<SyncRecord>;
+  getSyncRecords(): Promise<SyncRecord[]>;
 }
 
 function rulePath(options: GetRulesOptions = {}): string {
@@ -318,6 +366,26 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
       return payload.data as T;
     } catch (error) {
       if (error instanceof ConnectorUnavailableError || error instanceof RuleWriteConflictError || error instanceof RuleWriteRequestError) throw error;
+      throw new ConnectorUnavailableError();
+    }
+  }
+
+  async function syncData<T>(path: string, validator: (value: unknown) => value is T, body?: unknown): Promise<T> {
+    try {
+      const response = await fetchImpl(`${resolveConnectorBaseUrl(baseUrl)}${path}`, {
+        ...(body === undefined ? {} : { method: "POST" }),
+        headers: { Accept: "application/json", ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+          ...(sessionToken === undefined ? {} : { Authorization: `Bearer ${sessionToken}` }) },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      const payload: unknown = await response.json();
+      if (!response.ok && isRecord(payload) && typeof payload.code === "string" && typeof payload.message === "string") {
+        throw new SyncRequestError(payload.code, payload.message);
+      }
+      if (!response.ok || !isEnvelope(payload) || !validator(payload.data)) throw new ConnectorUnavailableError();
+      return payload.data;
+    } catch (error) {
+      if (error instanceof SyncRequestError || error instanceof ConnectorUnavailableError) throw error;
       throw new ConnectorUnavailableError();
     }
   }
@@ -361,6 +429,15 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
     },
     updateRule(id, request) {
       return writeRule<RuleDetail>(`/api/rules/${encodeURIComponent(id)}/content`, "PUT", request);
+    },
+    createSyncPreview(request) {
+      return syncData("/api/sync/previews", isSyncPreview, request);
+    },
+    confirmSync(previewId) {
+      return syncData(`/api/sync/previews/${encodeURIComponent(previewId)}/confirm`, isSyncRecord, { previewId });
+    },
+    getSyncRecords() {
+      return syncData("/api/sync/records", (value): value is SyncRecord[] => Array.isArray(value) && value.every(isSyncRecord));
     },
   };
 }
