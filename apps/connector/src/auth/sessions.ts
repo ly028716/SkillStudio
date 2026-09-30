@@ -17,7 +17,7 @@ function matches(left: string, right: string): boolean {
 
 /** In-memory local sessions issued from a caller-provided bootstrap credential. */
 export class RuleSessionStore {
-  private readonly sessions = new Map<string, Set<string>>();
+  private readonly sessions = new Map<string, { id: string; rootIds: Set<string> }>();
   private bootstrapState: "ready" | "reserved" | "used" = "ready";
   private reservation: symbol | undefined;
   private readonly issuedAt: number;
@@ -38,7 +38,13 @@ export class RuleSessionStore {
 
   isAuthorizedForRoot(request: IncomingMessage, rootId: string): boolean {
     const token = bearerToken(request);
-    return token !== null && (this.sessions.get(token)?.has(rootId) ?? false);
+    return token !== null && (this.sessions.get(token)?.rootIds.has(rootId) ?? false);
+  }
+
+  /** Stable opaque identity for an active Bearer session; never return the token. */
+  getSessionId(request: IncomingMessage): string | null {
+    const token = bearerToken(request);
+    return token === null ? null : this.sessions.get(token)?.id ?? null;
   }
 
   canBootstrap(request: IncomingMessage): boolean {
@@ -64,7 +70,7 @@ export class RuleSessionStore {
     this.bootstrapState = "used";
     this.reservation = undefined;
     const token = randomUUID();
-    this.sessions.set(token, new Set(rootIds));
+    this.sessions.set(token, { id: randomUUID(), rootIds: new Set(rootIds) });
     return token;
   }
 
