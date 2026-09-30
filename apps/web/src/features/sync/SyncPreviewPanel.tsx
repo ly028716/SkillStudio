@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useReducer, useState } from "react";
 
 import type { CreateSyncPreviewRequest, RuleDetail, RuleFormat, RuleRoot, SyncPreview, SyncRecord } from "@skillstudio/contracts";
 import { ConnectorUnavailableError, SyncRequestError, type ConnectorSessionClient } from "../../api/client.js";
@@ -48,6 +48,82 @@ export function syncOutcomeLabel(status: SyncRecord["status"]): string {
   }
 }
 
+export interface SyncFormState { rootId: string; directory: string; format: RuleFormat; skillName: string; skillDescription: string; }
+export interface SyncPreviewState { preview: SyncPreview | null; busy: "preview" | "confirm" | null; stale: boolean; error: string; record: SyncRecord | null; }
+type SyncPreviewAction =
+  | { type: "formChanged" | "previewStarted" | "confirmStarted" }
+  | { type: "previewSucceeded"; preview: SyncPreview }
+  | { type: "previewFailed" | "confirmFailed" | "sourceReloadFailed"; error: string }
+  | { type: "confirmSucceeded"; record: SyncRecord };
+
+export function initialSyncPreviewState(): SyncPreviewState {
+  return { preview: null, busy: null, stale: false, error: "", record: null };
+}
+
+export function syncPreviewReducer(state: SyncPreviewState, action: SyncPreviewAction): SyncPreviewState {
+  switch (action.type) {
+    case "formChanged": return initialSyncPreviewState();
+    case "previewStarted": return { ...state, busy: "preview", stale: true, error: "", record: null };
+    case "previewSucceeded": return { ...state, preview: action.preview, busy: null, stale: false, error: "" };
+    case "previewFailed": return { ...state, busy: null, stale: true, error: action.error };
+    case "confirmStarted": return { ...state, busy: "confirm", error: "" };
+    case "confirmSucceeded": return { ...state, busy: null, stale: true, record: action.record };
+    case "confirmFailed": return { ...state, busy: null, stale: true, error: action.error };
+    case "sourceReloadFailed": return { ...state, error: action.error };
+  }
+}
+
+export function createSyncActions({ api, source, getForm, getState, dispatch, onComplete, onCancel, onReloadSource }: {
+  api: ConnectorSessionClient;
+  source: RuleDetail;
+  getForm(): SyncFormState;
+  getState(): SyncPreviewState;
+  dispatch(action: SyncPreviewAction): void;
+  onComplete(record: SyncRecord): void;
+  onCancel(): void;
+  onReloadSource?: (() => Promise<void>) | undefined;
+}) {
+  // Keep action guards current even before React commits a batched reducer update.
+  let currentState = getState();
+  function emit(action: SyncPreviewAction) {
+    currentState = syncPreviewReducer(currentState, action);
+    dispatch(action);
+  }
+  return {
+    formChanged() { if (currentState.busy === null) emit({ type: "formChanged" }); },
+    async createPreview() {
+      const form = getForm();
+      if (currentState.busy !== null || !form.rootId || (form.format === "skill" && (!form.skillName.trim() || !form.skillDescription.trim()))) return;
+      const request: CreateSyncPreviewRequest = { sourceRuleId: source.id, sourceVersion: source.contentVersion,
+        targetRootId: form.rootId, targetDirectory: form.directory, targetFormat: form.format,
+        ...(form.format === "skill" ? { skillMetadata: { name: form.skillName.trim(), description: form.skillDescription.trim() } } : {}) };
+      emit({ type: "previewStarted" });
+      try { emit({ type: "previewSucceeded", preview: await api.createSyncPreview(request) }); }
+      catch (failure) {
+        const detail = failure instanceof SyncRequestError ? failure.message : "无法生成预览。请检查本地连接器。";
+        emit({ type: "previewFailed", error: `${detail} 旧预览不可确认，请重新预览。` });
+      }
+    },
+    async confirm() {
+      const current = currentState.preview;
+      if (current === null || currentState.busy !== null || currentState.stale || !current.canConfirm || Date.now() >= Date.parse(current.expiresAt)) return;
+      emit({ type: "confirmStarted" });
+      try { const record = await api.confirmSync(current.previewId); emit({ type: "confirmSucceeded", record }); onComplete(record); }
+      catch (failure) {
+        const detail = failure instanceof SyncRequestError ? failure.message
+          : failure instanceof ConnectorUnavailableError ? "连接器不可用。" : "确认失败。";
+        emit({ type: "confirmFailed", error: `${detail} 表单和当前预览已保留，请重新预览。` });
+      }
+    },
+    cancel() { if (currentState.busy === null) onCancel(); },
+    async reloadSource() {
+      if (!onReloadSource || currentState.busy !== null) return;
+      try { await onReloadSource(); }
+      catch { emit({ type: "sourceReloadFailed", error: "重新读取源规则失败。表单和预览仍保留，请检查连接器后重试。" }); }
+    },
+  };
+}
+
 const formatLabel: Record<RuleFormat, string> = { agents: "AGENTS.md", claude: "CLAUDE.md", skill: "SKILL.md" };
 const targetStateLabel = { missing: "将新建", existing: "将更新", unchanged: "内容未变化" } as const;
 
@@ -72,7 +148,7 @@ export interface SyncPreviewPanelProps {
   roots: RuleRoot[];
   onComplete(record: SyncRecord): void;
   onCancel(): void;
-  onReloadSource?(): void;
+  onReloadSource?(): Promise<void>;
 }
 
 export function SyncPreviewPanel({ api, source, roots, onComplete, onCancel, onReloadSource }: SyncPreviewPanelProps) {
@@ -81,12 +157,12 @@ export function SyncPreviewPanel({ api, source, roots, onComplete, onCancel, onR
   const [format, setFormat] = useState<RuleFormat>(source.format);
   const [skillName, setSkillName] = useState("");
   const [skillDescription, setSkillDescription] = useState("");
-  const [preview, setPreview] = useState<SyncPreview | null>(null);
-  const [busy, setBusy] = useState<"preview" | "confirm" | null>(null);
-  const [stale, setStale] = useState(false);
-  const [error, setError] = useState("");
-  const [record, setRecord] = useState<SyncRecord | null>(null);
+  const [state, dispatch] = useReducer(syncPreviewReducer, undefined, initialSyncPreviewState);
+  const { preview, busy, stale, error, record } = state;
   const [, setClock] = useState(0);
+  const actions = createSyncActions({ api, source,
+    getForm: () => ({ rootId, directory, format, skillName, skillDescription }), getState: () => state,
+    dispatch, onComplete, onCancel, onReloadSource });
 
   useEffect(() => {
     if (preview === null) return;
@@ -95,40 +171,17 @@ export function SyncPreviewPanel({ api, source, roots, onComplete, onCancel, onR
     return () => window.clearTimeout(timer);
   }, [preview]);
 
-  function changeForm(update: () => void) { if (busy !== null) return; update(); setPreview(null); setRecord(null); setStale(false); setError(""); }
-
-  async function createPreview() {
-    if (busy !== null || !rootId || (format === "skill" && (!skillName.trim() || !skillDescription.trim()))) return;
-    const request: CreateSyncPreviewRequest = { sourceRuleId: source.id, sourceVersion: source.contentVersion,
-      targetRootId: rootId, targetDirectory: directory, targetFormat: format,
-      ...(format === "skill" ? { skillMetadata: { name: skillName.trim(), description: skillDescription.trim() } } : {}) };
-    setBusy("preview"); setError(""); setRecord(null);
-    try { setPreview(await api.createSyncPreview(request)); setStale(false); }
-    catch (failure) { setError(failure instanceof SyncRequestError ? failure.message : "无法生成预览。请检查本地连接器后重试。"); }
-    finally { setBusy(null); }
-  }
-
-  async function confirm() {
-    if (preview === null || busy !== null || stale || !preview.canConfirm || Date.now() >= Date.parse(preview.expiresAt)) return;
-    setBusy("confirm"); setError("");
-    try { const result = await api.confirmSync(preview.previewId); setRecord(result); setStale(true); onComplete(result); }
-    catch (failure) {
-      if (failure instanceof SyncRequestError) {
-        setError(failure.message + (failure.code === "CONFLICT" || failure.code === "ALREADY_EXISTS" || failure.code === "PREVIEW_EXPIRED" || failure.code === "NOT_FOUND" ? " 请重新载入源规则并生成新预览。" : ""));
-        if (["CONFLICT", "ALREADY_EXISTS", "PREVIEW_EXPIRED", "NOT_FOUND", "UNAUTHORIZED", "PATH_OUTSIDE_ROOT"].includes(failure.code)) setStale(true);
-      } else setError(failure instanceof ConnectorUnavailableError ? "连接器不可用，预览信息仍保留。请确认连接后重新预览。" : "确认失败，预览信息仍保留。请重试。");
-    } finally { setBusy(null); }
-  }
+  function changeForm(update: () => void) { if (busy !== null) return; update(); actions.formChanged(); }
 
   return <section className="sync-panel" aria-label="转换或同步规则">
-    <div className="create-panel-heading"><div><p className="eyebrow">RULE SYNC</p><h2>转换 / 同步规则</h2></div><button className="secondary-action" type="button" onClick={onCancel} disabled={busy !== null}>取消</button></div>
+    <div className="create-panel-heading"><div><p className="eyebrow">RULE SYNC</p><h2>转换 / 同步规则</h2></div><button className="secondary-action" type="button" onClick={actions.cancel} disabled={busy !== null}>取消</button></div>
     <p className="sync-source">源：{source.relativePath} · {formatLabel[source.format]} · {source.contentVersion}</p>
     <div className="sync-fields"><label>授权目标根目录<select value={rootId} onChange={(event) => changeForm(() => setRootId(event.target.value))}>{roots.map((root) => <option key={root.id} value={root.id}>{root.path}</option>)}</select></label><label>根内相对目录<input value={directory} onChange={(event) => changeForm(() => setDirectory(event.target.value))} /></label><label>目标格式<select value={format} onChange={(event) => changeForm(() => setFormat(event.target.value as RuleFormat))}>{(Object.keys(formatLabel) as RuleFormat[]).map((item) => <option key={item} value={item}>{formatLabel[item]}</option>)}</select></label></div>
     {format === "skill" && <div className="sync-fields sync-skill-fields"><label>Skill 名称（必填）<input value={skillName} onChange={(event) => changeForm(() => setSkillName(event.target.value))} /></label><label>Skill 描述（必填）<input value={skillDescription} onChange={(event) => changeForm(() => setSkillDescription(event.target.value))} /></label></div>}
-    <button type="button" className="secondary-action" disabled={busy !== null || !rootId || (format === "skill" && (!skillName.trim() || !skillDescription.trim()))} onClick={() => void createPreview()}>{busy === "preview" ? "正在生成预览…" : "生成预览"}</button>
+    <button type="button" className="secondary-action" disabled={busy !== null || !rootId || (format === "skill" && (!skillName.trim() || !skillDescription.trim()))} onClick={() => void actions.createPreview()}>{busy === "preview" ? "正在生成预览…" : "生成预览"}</button>
     {error && <p className="write-error" role="alert">{error}</p>}
-    {stale && record === null && onReloadSource && <button type="button" className="secondary-action" onClick={onReloadSource}>重新读取源规则</button>}
+    {stale && record === null && onReloadSource && <button type="button" className="secondary-action" disabled={busy !== null} onClick={() => void actions.reloadSource()}>重新读取源规则</button>}
     {record && <p className="sync-outcome" role="status">{syncOutcomeLabel(record.status)}</p>}
-    {preview && <SyncPreviewView preview={preview} confirming={busy === "confirm"} stale={stale} onConfirm={() => void confirm()} />}
+    {preview && <SyncPreviewView preview={preview} confirming={busy === "confirm"} stale={stale} onConfirm={() => void actions.confirm()} />}
   </section>;
 }

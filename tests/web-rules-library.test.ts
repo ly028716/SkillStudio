@@ -6,6 +6,7 @@ import test from "node:test";
 
 import type { ConnectorSessionClient } from "../apps/web/src/api/client.js";
 import { createConnectorSessionClient } from "../apps/web/src/api/client.js";
+import { SyncRequestError } from "../apps/web/src/api/client.js";
 import type { RuleDetail, RuleSummary, SyncPreview, SyncRecord } from "@skillstudio/contracts";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -165,4 +166,110 @@ test("sync outcome copy distinguishes disk write, unchanged content and conflict
   assert.match(label("unchanged"), /内容未变化/);
   assert.match(label("conflict"), /重新预览/);
   assert.doesNotMatch(label("created"), /工具已加载/);
+});
+
+function syncActionHarness(overrides: Partial<ConnectorSessionClient> = {}) {
+  const source: RuleDetail = { ...rules[1]!, content: "# Agent instructions" };
+  const calls: string[] = [];
+  let form = { rootId: "workspace-a", directory: "target", format: "claude" as const, skillName: "", skillDescription: "" };
+  const api = {
+    createSyncPreview: async () => { calls.push("preview"); return preview; },
+    confirmSync: async () => { calls.push("confirm"); return { id: "record-1", time: "2026-09-30T00:00:00Z", source: preview.source, target: { rootId: "workspace-a", relativePath: "target/CLAUDE.md", format: "claude" as const }, status: "created" as const }; },
+    ...overrides,
+  } as ConnectorSessionClient;
+  const initial = (syncPanel as Record<string, unknown>).initialSyncPreviewState as () => unknown;
+  const reduce = (syncPanel as Record<string, unknown>).syncPreviewReducer as (state: unknown, action: unknown) => unknown;
+  const factory = (syncPanel as Record<string, unknown>).createSyncActions as (options: unknown) => { formChanged(): void; createPreview(): Promise<void>; confirm(): Promise<void>; cancel(): void; reloadSource(): Promise<void> };
+  assert.equal(typeof initial, "function"); assert.equal(typeof reduce, "function"); assert.equal(typeof factory, "function");
+  let state = initial();
+  const dispatch = (action: unknown) => { state = reduce(state, action); };
+  const actions = factory({ api, source, getForm: () => form, getState: () => state, dispatch,
+    onComplete: () => calls.push("complete"), onCancel: () => calls.push("cancel"),
+    onReloadSource: async () => { calls.push("reload"); throw new Error("offline"); } });
+  return { actions, calls, get state() { return state as { preview: SyncPreview | null; stale: boolean; error: string; busy: string | null } },
+    get form() { return form }, setForm(next: typeof form) { form = next; actions.formChanged(); } };
+}
+
+test("preview and cancel never call confirmation", async () => {
+  const harness = syncActionHarness();
+  await harness.actions.createPreview();
+  assert.deepEqual(harness.calls, ["preview"]);
+  assert.equal(harness.state.preview?.previewId, preview.previewId);
+  harness.actions.cancel();
+  assert.deepEqual(harness.calls, ["preview", "cancel"]);
+});
+
+test("Skill metadata is required and changing form invalidates confirmation", async () => {
+  const harness = syncActionHarness();
+  harness.setForm({ ...harness.form, format: "skill", skillName: "", skillDescription: "" });
+  await harness.actions.createPreview();
+  assert.deepEqual(harness.calls, []);
+  harness.setForm({ ...harness.form, skillName: "review", skillDescription: "Review changes" });
+  await harness.actions.createPreview();
+  assert.deepEqual(harness.calls, ["preview"]);
+  harness.setForm({ ...harness.form, skillDescription: "New description" });
+  assert.equal(harness.state.preview, null);
+  await harness.actions.confirm();
+  assert.deepEqual(harness.calls, ["preview"]);
+});
+
+test("failed re-preview preserves form and old preview but blocks its confirmation", async () => {
+  let attempts = 0;
+  let rejectRefresh: ((error: unknown) => void) | undefined;
+  const harness = syncActionHarness({ createSyncPreview: async () => {
+    attempts++;
+    if (attempts === 1) return preview;
+    if (attempts === 3) return { ...preview, previewId: "fresh-preview" };
+    return await new Promise<SyncPreview>((_resolve, reject) => { rejectRefresh = reject; });
+  } });
+  await harness.actions.createPreview();
+  const originalForm = { ...harness.form };
+  const pending = harness.actions.createPreview();
+  assert.equal(harness.state.stale, true, "old preview must be disabled as soon as refresh starts");
+  await harness.actions.confirm();
+  assert.deepEqual(harness.calls, [], "refresh in flight must not confirm old preview");
+  rejectRefresh?.(new SyncRequestError("CONFLICT", "规则已变化"));
+  await pending;
+  assert.deepEqual(harness.form, originalForm);
+  assert.equal(harness.state.preview?.previewId, preview.previewId);
+  assert.equal(harness.state.stale, true);
+  assert.match(harness.state.error, /重新预览/);
+  await harness.actions.confirm();
+  assert.deepEqual(harness.calls, []);
+  await harness.actions.createPreview();
+  assert.equal(harness.state.preview?.previewId, "fresh-preview");
+  assert.equal(harness.state.stale, false);
+  await harness.actions.confirm();
+  assert.deepEqual(harness.calls, ["confirm", "complete"]);
+});
+
+test("a batched refresh event cannot confirm the old preview before React rerenders", async () => {
+  const initial = (syncPanel as Record<string, unknown>).initialSyncPreviewState as () => { preview: SyncPreview | null; busy: string | null; stale: boolean };
+  const factory = (syncPanel as Record<string, unknown>).createSyncActions as (options: unknown) => { createPreview(): Promise<void>; confirm(): Promise<void> };
+  const renderedState = { ...initial(), preview };
+  const queued: unknown[] = [];
+  let confirmCalls = 0;
+  let rejectRefresh: ((error: unknown) => void) | undefined;
+  const api = { createSyncPreview: () => new Promise<SyncPreview>((_resolve, reject) => { rejectRefresh = reject; }),
+    confirmSync: async () => { confirmCalls++; throw new Error("should not confirm"); } } as unknown as ConnectorSessionClient;
+  const actions = factory({ api, source: { ...rules[1]!, content: "# Agent instructions" },
+    getForm: () => ({ rootId: "workspace-a", directory: "target", format: "claude", skillName: "", skillDescription: "" }),
+    getState: () => renderedState, dispatch: (action: unknown) => queued.push(action),
+    onComplete: () => undefined, onCancel: () => undefined });
+  const pending = actions.createPreview();
+  assert.ok(queued.length > 0);
+  await actions.confirm();
+  assert.equal(confirmCalls, 0);
+  rejectRefresh?.(new SyncRequestError("UNAUTHORIZED", "未授权"));
+  await pending;
+});
+
+test("successful confirmation reports created and source reload failure is visible in sync state", async () => {
+  const harness = syncActionHarness();
+  await harness.actions.createPreview();
+  await harness.actions.reloadSource();
+  assert.match(harness.state.error, /重新读取源规则失败/);
+  assert.equal(harness.state.preview?.previewId, preview.previewId);
+  await harness.actions.confirm();
+  assert.deepEqual(harness.calls, ["preview", "reload", "confirm", "complete"]);
 });
