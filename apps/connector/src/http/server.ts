@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import { randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
 
-import { createEnvelope, type CreateRuleRequest, type HarnessReport, type RuleFormat, type UpdateRuleRequest } from "@skillstudio/contracts";
+import { createEnvelope, type CreateRuleRequest, type CreateSyncPreviewRequest, type HarnessReport, type RuleFormat, type UpdateRuleRequest } from "@skillstudio/contracts";
 
 import {
   createHarnessesService,
@@ -11,6 +11,7 @@ import {
 import { RuleSessionStore } from "../auth/sessions.js";
 import { listToolAdapters } from "../adapters/registry.js";
 import { RuleRepository, RuleRepositoryError } from "../rules/repository.js";
+import { RuleSyncService, RuleSyncServiceError } from "../sync/service.js";
 
 const LOOPBACK_ADDRESS = "127.0.0.1";
 const JSON_HEADERS = {
@@ -25,6 +26,7 @@ interface ConnectorServerOptions {
   discoverHarnesses?: () => Promise<HarnessReport[]>;
   harnesses?: HarnessesService;
   rules?: RuleRepository;
+  sync?: RuleSyncService;
   isRuleSessionAuthorized?: (request: IncomingMessage) => boolean;
   isRuleRootAuthorized?: (request: IncomingMessage, rootId: string) => boolean;
   sessions?: RuleSessionStore;
@@ -112,6 +114,54 @@ function parseUpdateRuleRequest(value: unknown): UpdateRuleRequest | null {
   return { content: value.content, baseVersion: value.baseVersion };
 }
 
+function parseSyncPreviewRequest(value: unknown): CreateSyncPreviewRequest | null {
+  if (!isRecord(value) || Object.keys(value).some((key) => ![
+    "sourceRuleId", "sourceVersion", "targetRootId", "targetDirectory", "targetFormat", "skillMetadata",
+  ].includes(key))) return null;
+  if (typeof value.sourceRuleId !== "string" || !value.sourceRuleId ||
+    typeof value.sourceVersion !== "string" || !value.sourceVersion ||
+    typeof value.targetRootId !== "string" || !value.targetRootId ||
+    typeof value.targetDirectory !== "string" ||
+    (value.targetFormat !== "skill" && value.targetFormat !== "claude" && value.targetFormat !== "agents")) return null;
+  if (value.skillMetadata !== undefined && (!isRecord(value.skillMetadata) ||
+    Object.keys(value.skillMetadata).some((key) => !["name", "description"].includes(key)) ||
+    typeof value.skillMetadata.name !== "string" || typeof value.skillMetadata.description !== "string")) return null;
+  return {
+    sourceRuleId: value.sourceRuleId, sourceVersion: value.sourceVersion, targetRootId: value.targetRootId,
+    targetDirectory: value.targetDirectory, targetFormat: value.targetFormat,
+    ...(value.skillMetadata === undefined ? {} : {
+      skillMetadata: { name: (value.skillMetadata as { name: string }).name,
+        description: (value.skillMetadata as { description: string }).description },
+    }),
+  };
+}
+
+function parseSyncConfirmation(value: unknown): string | null {
+  return isRecord(value) && Object.keys(value).length === 1 &&
+    typeof value.previewId === "string" && value.previewId.length > 0 && value.previewId.length <= 200
+    ? value.previewId : null;
+}
+
+const SYNC_ERROR_MESSAGES: Record<string, string> = {
+  INVALID_REQUEST: "同步请求无效。", NOT_FOUND: "规则或预览不存在。", UNAUTHORIZED: "该会话未授权此规则根目录。",
+  CONFLICT: "规则已变化，请重新预览。", PREVIEW_EXPIRED: "预览已过期，请重新预览。",
+  LIMIT_EXCEEDED: "同步请求或规则超过大小限制。", ALREADY_EXISTS: "目标规则已存在，请重新预览。",
+  PATH_OUTSIDE_ROOT: "目标路径不属于已授权规则根目录。", ROOT_UNAVAILABLE: "规则根目录不可用。",
+  UNSUPPORTED_FILESYSTEM: "目标文件系统不支持安全同步写入。", FAILED: "同步失败，请重新预览后重试。",
+};
+
+function writeSyncError(response: import("node:http").ServerResponse, requestId: string, error: unknown): void {
+  const code = error instanceof RuleSyncServiceError ? error.code : "FAILED";
+  const status = code === "NOT_FOUND" ? 404
+    : code === "PREVIEW_EXPIRED" ? 410
+      : code === "UNAUTHORIZED" || code === "PATH_OUTSIDE_ROOT" ? 403
+        : code === "CONFLICT" || code === "ALREADY_EXISTS" || code === "ROOT_UNAVAILABLE" ? 409
+          : code === "LIMIT_EXCEEDED" ? 413
+            : code === "UNSUPPORTED_FILESYSTEM" ? 422
+              : code === "INVALID_REQUEST" ? 400 : 500;
+  writeJson(response, status, { code, message: SYNC_ERROR_MESSAGES[code], requestId });
+}
+
 function writeRuleError(response: import("node:http").ServerResponse, requestId: string, error: unknown): void {
   if (!(error instanceof RuleRepositoryError)) {
     writeJson(response, 500, { code: "INTERNAL", message: "The connector could not write the rule.", requestId });
@@ -157,6 +207,7 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
   });
   const rules = options.rules ?? new RuleRepository();
   const sessions = options.sessions ?? new RuleSessionStore(options.bootstrapToken);
+  const sync = options.sync ?? new RuleSyncService(rules);
   const isRuleSessionAuthorized = options.isRuleSessionAuthorized ?? ((request) => sessions.isAuthorized(request));
   const isRuleRootAuthorized = options.isRuleRootAuthorized ?? ((request, rootId) => sessions.isAuthorizedForRoot(request, rootId));
   const server = createServer(async (request, response) => {
@@ -217,6 +268,56 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
       try {
         writeJson(response, 201, createEnvelope(id, await rules.createRule(createRequest)));
       } catch (error) { writeRuleError(response, id, error); }
+      return;
+    }
+
+    if (pathname === "/api/sync/previews" && request.method === "POST") {
+      if (!isRuleSessionAuthorized(request)) { writeJson(response, 401, unauthorized(id)); return; }
+      const sessionId = sessions.getSessionId(request);
+      if (sessionId === null) { writeJson(response, 401, unauthorized(id)); return; }
+      let body: unknown;
+      try { body = await readJsonBody(request); } catch (error) {
+        writeSyncError(response, id, new RuleSyncServiceError(
+          error instanceof Error && error.message === "body too large" ? "LIMIT_EXCEEDED" : "INVALID_REQUEST", "",
+        ));
+        return;
+      }
+      const previewRequest = parseSyncPreviewRequest(body);
+      if (previewRequest === null) { writeSyncError(response, id, new RuleSyncServiceError("INVALID_REQUEST", "")); return; }
+      const source = rules.listRules().find((rule) => rule.id === previewRequest.sourceRuleId);
+      if (source === undefined) { writeSyncError(response, id, new RuleSyncServiceError("NOT_FOUND", "")); return; }
+      if (!isRuleRootAuthorized(request, source.rootId) || !isRuleRootAuthorized(request, previewRequest.targetRootId)) {
+        writeSyncError(response, id, new RuleSyncServiceError("PATH_OUTSIDE_ROOT", ""));
+        return;
+      }
+      try { writeJson(response, 201, createEnvelope(id, await sync.createPreview(sessionId, previewRequest))); }
+      catch (error) { writeSyncError(response, id, error); }
+      return;
+    }
+
+    const confirmPreviewId = pathname.match(/^\/api\/sync\/previews\/([^/]+)\/confirm$/)?.[1];
+    if (confirmPreviewId !== undefined && request.method === "POST") {
+      if (!isRuleSessionAuthorized(request)) { writeJson(response, 401, unauthorized(id)); return; }
+      const sessionId = sessions.getSessionId(request);
+      if (sessionId === null) { writeJson(response, 401, unauthorized(id)); return; }
+      let decodedId: string;
+      try { decodedId = decodeURIComponent(confirmPreviewId); } catch {
+        writeSyncError(response, id, new RuleSyncServiceError("INVALID_REQUEST", "")); return;
+      }
+      let body: unknown;
+      try { body = await readJsonBody(request); } catch (error) {
+        writeSyncError(response, id, new RuleSyncServiceError(
+          error instanceof Error && error.message === "body too large" ? "LIMIT_EXCEEDED" : "INVALID_REQUEST", "",
+        ));
+        return;
+      }
+      const bodyId = parseSyncConfirmation(body);
+      if (bodyId === null || bodyId !== decodedId) {
+        writeSyncError(response, id, new RuleSyncServiceError("INVALID_REQUEST", "")); return;
+      }
+      try { writeJson(response, 200, createEnvelope(id, await sync.confirm(sessionId, decodedId,
+        (rootId) => isRuleRootAuthorized(request, rootId)))); }
+      catch (error) { writeSyncError(response, id, error); }
       return;
     }
 
@@ -297,6 +398,18 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
         return;
       }
       writeJson(response, 200, createEnvelope(id, rules.listRules(query)));
+      return;
+    }
+
+    if (pathname === "/api/sync/records") {
+      if (!isRuleSessionAuthorized(request)) { writeJson(response, 401, unauthorized(id)); return; }
+      const sessionId = sessions.getSessionId(request);
+      if (sessionId === null) { writeJson(response, 401, unauthorized(id)); return; }
+      if ([...url.searchParams].length > 0) { writeSyncError(response, id, new RuleSyncServiceError("INVALID_REQUEST", "")); return; }
+      writeJson(response, 200, createEnvelope(id, sync.listRecords(sessionId).map((record) =>
+        record.errorCode === undefined ? record : {
+          ...record, reason: SYNC_ERROR_MESSAGES[record.errorCode] ?? SYNC_ERROR_MESSAGES.FAILED,
+        })));
       return;
     }
 

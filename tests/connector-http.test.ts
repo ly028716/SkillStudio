@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 
-import { type HarnessReport, type RuleDetail, type RuleSummary } from "@skillstudio/contracts";
+import { type CreateSyncPreviewRequest, type HarnessReport, type RuleDetail, type RuleSummary, type SyncPreview, type SyncRecord } from "@skillstudio/contracts";
 import { createConnectorServer } from "../apps/connector/src/http/server.js";
-import { RuleRepository } from "../apps/connector/src/rules/repository.js";
+import { RuleRepository, RuleRepositoryError } from "../apps/connector/src/rules/repository.js";
 import { RuleSessionStore } from "../apps/connector/src/auth/sessions.js";
+import { RuleSyncService } from "../apps/connector/src/sync/service.js";
 
 const reports: HarnessReport[] = ["codex", "hermes", "deepseek"].map((kind) => ({
   schemaVersion: "2026-09-10",
@@ -20,7 +21,7 @@ const reports: HarnessReport[] = ["codex", "hermes", "deepseek"].map((kind) => (
 
 async function withConnector(
   run: (baseUrl: string) => Promise<void>,
-  options: { rules?: RuleRepository; isRuleSessionAuthorized?: () => boolean } = {},
+  options: { rules?: RuleRepository; sync?: RuleSyncService; isRuleSessionAuthorized?: () => boolean; isRuleRootAuthorized?: (_request: unknown, rootId: string) => boolean; sessions?: RuleSessionStore } = {},
 ): Promise<void> {
   const connector = createConnectorServer({
     port: 0,
@@ -65,6 +66,27 @@ function assertSafeJsonHeaders(response: Response): void {
   assert.equal(response.headers.get("content-type"), "application/json; charset=utf-8");
   assert.equal(response.headers.get("cache-control"), "no-store");
   assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+}
+
+function syncSessionOptions(rules: RuleRepository, allowedRoots: Set<string>) {
+  return {
+    rules,
+    isRuleSessionAuthorized: () => true,
+    isRuleRootAuthorized: (_request: unknown, rootId: string) => allowedRoots.has(rootId),
+    sessions: { getSessionId: (request: { headers: { authorization?: string } }) => request.headers.authorization?.slice(7) ?? null } as RuleSessionStore,
+  };
+}
+
+function syncHeaders(session = "session-a") {
+  return { Authorization: `Bearer ${session}`, "Content-Type": "application/json" };
+}
+
+function syncRequest(source: RuleDetail, targetRootId: string, targetDirectory = "synced"): CreateSyncPreviewRequest {
+  return { sourceRuleId: source.id, sourceVersion: source.contentVersion, targetRootId, targetDirectory, targetFormat: "agents" };
+}
+
+function postSync(baseUrl: string, route: string, body: unknown, session = "session-a") {
+  return fetch(`${baseUrl}${route}`, { method: "POST", headers: syncHeaders(session), body: JSON.stringify(body) });
 }
 
 test("returns the exact versioned health envelope with an injected request id", async () => {
@@ -459,4 +481,213 @@ test("binds its listening socket to IPv4 loopback only", async () => {
   } finally {
     await connector.close();
   }
+});
+
+test("sync routes require a paired session and both authorized roots before reading source content", async () => {
+  await withRules(async (rules, _summaries, source) => {
+    const targetRoot = await mkdtemp(path.join(tmpdir(), "skillstudio-http-sync-target-"));
+    try {
+      const target = await rules.addRoot(targetRoot);
+      const request = syncRequest(source, target.root.id);
+      await withConnector(async (baseUrl) => {
+        for (const route of ["/api/sync/previews", "/api/sync/previews/missing/confirm", "/api/sync/records"]) {
+          const response = route.endsWith("records")
+            ? await fetch(`${baseUrl}${route}`)
+            : await postSync(baseUrl, route, route.endsWith("confirm") ? { previewId: "missing" } : request);
+          assert.equal(response.status, 401);
+        }
+      }, { rules });
+
+      const allowedRoots = new Set([target.root.id]);
+      const getRule = rules.getRule.bind(rules);
+      let sourceReads = 0;
+      rules.getRule = async (ruleId) => { sourceReads++; return getRule(ruleId); };
+      await withConnector(async (baseUrl) => {
+        const deniedSource = await postSync(baseUrl, "/api/sync/previews", request);
+        assert.equal(deniedSource.status, 403);
+        assert.equal((await deniedSource.json() as { code: string }).code, "PATH_OUTSIDE_ROOT");
+        allowedRoots.clear();
+        allowedRoots.add(source.rootId);
+        const deniedTarget = await postSync(baseUrl, "/api/sync/previews", request);
+        assert.equal(deniedTarget.status, 403);
+        assert.equal(sourceReads, 0);
+      }, syncSessionOptions(rules, allowedRoots));
+    } finally {
+      await rm(targetRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+test("sync preview, confirmation and records succeed within one session", async () => {
+  await withRules(async (rules, _summaries, source) => {
+    const allowedRoots = new Set([source.rootId]);
+    await withConnector(async (baseUrl) => {
+      const previewResponse = await postSync(baseUrl, "/api/sync/previews", syncRequest(source, source.rootId));
+      assert.equal(previewResponse.status, 201);
+      assertSafeJsonHeaders(previewResponse);
+      const preview = (await previewResponse.json() as { data: SyncPreview }).data;
+      assert.equal(preview.canConfirm, true);
+      assert.equal(preview.content, source.content);
+
+      const confirmed = await postSync(baseUrl, `/api/sync/previews/${preview.previewId}/confirm`, { previewId: preview.previewId });
+      assert.equal(confirmed.status, 200);
+      const record = (await confirmed.json() as { data: SyncRecord }).data;
+      assert.equal(record.status, "created");
+      assert.equal(await readFile(path.join(rules.listRoots()[0]!.path, "synced", "AGENTS.md"), "utf8"), source.content);
+
+      const records = await fetch(`${baseUrl}/api/sync/records`, { headers: syncHeaders() });
+      assert.equal(records.status, 200);
+      assert.deepEqual((await records.json() as { data: SyncRecord[] }).data, [record]);
+      const otherRecords = await fetch(`${baseUrl}/api/sync/records`, { headers: syncHeaders("session-b") });
+      assert.deepEqual((await otherRecords.json() as { data: SyncRecord[] }).data, []);
+      const replay = await postSync(baseUrl, `/api/sync/previews/${preview.previewId}/confirm`, { previewId: preview.previewId });
+      assert.equal(replay.status, 404);
+    }, syncSessionOptions(rules, allowedRoots));
+  });
+});
+
+test("sync rejects malformed and oversized bodies and permits confirmation body only with matching previewId", async () => {
+  await withRules(async (rules, _summaries, source) => {
+    await withConnector(async (baseUrl) => {
+      const request = syncRequest(source, source.rootId);
+      for (const bad of [{ ...request, content: "injected" }, { ...request, targetFormat: "invalid" }, { ...request, targetDirectory: 1 }, [], null]) {
+        const response = await postSync(baseUrl, "/api/sync/previews", bad);
+        assert.equal(response.status, 400);
+      }
+      const malformed = await fetch(`${baseUrl}/api/sync/previews`, { method: "POST", headers: syncHeaders(), body: "{" });
+      assert.equal(malformed.status, 400);
+      const oversized = await postSync(baseUrl, "/api/sync/previews", { ...request, padding: "x".repeat(70_000) });
+      assert.equal(oversized.status, 413);
+      const outside = await postSync(baseUrl, "/api/sync/previews", { ...request, targetDirectory: "../outside" });
+      assert.equal(outside.status, 403);
+      assert.equal((await outside.json() as { code: string }).code, "PATH_OUTSIDE_ROOT");
+      const missingSource = await postSync(baseUrl, "/api/sync/previews", { ...request, sourceRuleId: "missing" });
+      assert.equal(missingSource.status, 404);
+
+      const created = await postSync(baseUrl, "/api/sync/previews", request);
+      assert.equal(created.status, 201);
+      const previewId = (await created.json() as { data: SyncPreview }).data.previewId;
+      for (const bad of [{ previewId, content: "injected" }, { previewId, targetPath: "elsewhere" }, { previewId: "wrong" }, {}, null]) {
+        const response = await postSync(baseUrl, `/api/sync/previews/${previewId}/confirm`, bad);
+        assert.equal(response.status, 400);
+      }
+      const malformedId = await postSync(baseUrl, "/api/sync/previews/%ZZ/confirm", { previewId });
+      assert.equal(malformedId.status, 400);
+      const confirm = await postSync(baseUrl, `/api/sync/previews/${previewId}/confirm`, { previewId });
+      assert.equal(confirm.status, 200);
+    }, syncSessionOptions(rules, new Set([source.rootId])));
+  });
+});
+
+test("sync binds previews to sessions, reauthorizes roots on confirm and redacts conflict errors", async () => {
+  await withRules(async (rules, _summaries, source) => {
+    const allowedRoots = new Set([source.rootId]);
+    await withConnector(async (baseUrl) => {
+      const create = async () => {
+        const response = await postSync(baseUrl, "/api/sync/previews", syncRequest(source, source.rootId));
+        assert.equal(response.status, 201);
+        return (await response.json() as { data: SyncPreview }).data.previewId;
+      };
+      const foreignId = await create();
+      const foreign = await postSync(baseUrl, `/api/sync/previews/${foreignId}/confirm`, { previewId: foreignId }, "session-b");
+      assert.equal(foreign.status, 404);
+
+      const revokedId = await create();
+      allowedRoots.clear();
+      const revoked = await postSync(baseUrl, `/api/sync/previews/${revokedId}/confirm`, { previewId: revokedId });
+      assert.equal(revoked.status, 403);
+      allowedRoots.add(source.rootId);
+
+      const conflictId = await create();
+      const rootPath = rules.listRoots()[0]!.path;
+      await mkdir(path.join(rootPath, "synced"), { recursive: true });
+      await writeFile(path.join(rootPath, "synced", "AGENTS.md"), "SECRET CONFLICT CONTENT", "utf8");
+      const conflict = await postSync(baseUrl, `/api/sync/previews/${conflictId}/confirm`, { previewId: conflictId });
+      assert.equal(conflict.status, 409);
+      const body = await conflict.text();
+      assert.equal(body.includes("SECRET CONFLICT CONTENT"), false);
+      assert.equal((JSON.parse(body) as { code: string }).code, "CONFLICT");
+      assert.equal(await readFile(path.join(rootPath, "synced", "AGENTS.md"), "utf8"), "SECRET CONFLICT CONTENT");
+    }, syncSessionOptions(rules, allowedRoots));
+  });
+});
+
+test("sync maps expired and unsupported filesystem failures without exposing repository messages", async () => {
+  await withRules(async (rules, _summaries, source) => {
+    let now = 0;
+    const sync = new RuleSyncService(rules, { now: () => now });
+    await withConnector(async (baseUrl) => {
+      const create = async () => {
+        const response = await postSync(baseUrl, "/api/sync/previews", syncRequest(source, source.rootId));
+        assert.equal(response.status, 201);
+        return (await response.json() as { data: SyncPreview }).data.previewId;
+      };
+      const expiredId = await create();
+      now = 300_000;
+      const expired = await postSync(baseUrl, `/api/sync/previews/${expiredId}/confirm`, { previewId: expiredId });
+      assert.equal(expired.status, 410);
+      assert.equal((await expired.json() as { code: string }).code, "PREVIEW_EXPIRED");
+
+      const unsupportedId = await create();
+      rules.writeSyncTarget = async () => {
+        throw new RuleRepositoryError("UNSUPPORTED_FILESYSTEM", "SECRET RULE BODY from repository");
+      };
+      const unsupported = await postSync(baseUrl, `/api/sync/previews/${unsupportedId}/confirm`, { previewId: unsupportedId });
+      assert.equal(unsupported.status, 422);
+      const responseBody = await unsupported.text();
+      assert.equal((JSON.parse(responseBody) as { code: string }).code, "UNSUPPORTED_FILESYSTEM");
+      assert.equal(responseBody.includes("SECRET RULE BODY"), false);
+      const records = await fetch(`${baseUrl}/api/sync/records`, { headers: syncHeaders() });
+      const recordsBody = await records.text();
+      assert.equal((JSON.parse(recordsBody) as { data: SyncRecord[] }).data[0]?.errorCode, "UNSUPPORTED_FILESYSTEM");
+      assert.equal(recordsBody.includes("SECRET RULE BODY"), false);
+    }, { ...syncSessionOptions(rules, new Set([source.rootId])), sync });
+  });
+});
+
+test("sync returns a blocked preview when conversion lacks required Skill metadata", async () => {
+  await withRules(async (rules, _summaries, source) => {
+    await withConnector(async (baseUrl) => {
+      const response = await postSync(baseUrl, "/api/sync/previews", {
+        ...syncRequest(source, source.rootId), targetFormat: "skill",
+      });
+      assert.equal(response.status, 201);
+      const preview = (await response.json() as { data: SyncPreview }).data;
+      assert.equal(preview.canConfirm, false);
+      assert.equal(preview.warnings.some((warning) => warning.kind === "blocking"), true);
+      const confirm = await postSync(baseUrl, `/api/sync/previews/${preview.previewId}/confirm`, { previewId: preview.previewId });
+      assert.equal(confirm.status, 404);
+    }, syncSessionOptions(rules, new Set([source.rootId])));
+  });
+});
+
+test("sync uses bootstrap issued session identity and root authorization", async () => {
+  await withRuleRoot(async (root) => {
+    const connector = createConnectorServer({ port: 0, bootstrapToken: "bootstrap-123" });
+    const port = await connector.listen();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      const bootstrapped = await postSync(baseUrl, "/api/bootstrap", { roots: [root] }, "bootstrap-123");
+      assert.equal(bootstrapped.status, 201);
+      const bootstrappedData = (await bootstrapped.json() as { data: { sessionToken: string; roots: { id: string }[] } }).data;
+      const headers = syncHeaders(bootstrappedData.sessionToken);
+      const listed = await fetch(`${baseUrl}/api/rules`, { headers });
+      const source = (await listed.json() as { data: RuleSummary[] }).data[0]!;
+      const previewResponse = await fetch(`${baseUrl}/api/sync/previews`, {
+        method: "POST", headers, body: JSON.stringify({
+          sourceRuleId: source.id, sourceVersion: source.contentVersion,
+          targetRootId: bootstrappedData.roots[0]!.id, targetDirectory: "synced", targetFormat: "agents",
+        }),
+      });
+      assert.equal(previewResponse.status, 201);
+      const preview = (await previewResponse.json() as { data: SyncPreview }).data;
+      const confirmed = await fetch(`${baseUrl}/api/sync/previews/${preview.previewId}/confirm`, {
+        method: "POST", headers, body: JSON.stringify({ previewId: preview.previewId }),
+      });
+      assert.equal(confirmed.status, 200);
+      assert.equal(await readFile(path.join(root, "synced", "AGENTS.md"), "utf8"), "# Bootstrap rules\n\nRead from an authorized root.");
+    } finally {
+      await connector.close();
+    }
+  });
 });
