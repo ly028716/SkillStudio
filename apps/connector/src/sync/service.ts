@@ -12,7 +12,8 @@ export class RuleSyncServiceError extends Error {
   constructor(readonly code: ErrorCode, message: string) { super(message); this.name = "RuleSyncServiceError"; }
 }
 
-interface StoredPreview { sessionId: string; expiresAt: number; preview: SyncPreview }
+interface StoredPreview { sessionId: string; expiresAt: number; preview: SyncPreview; evictionTimer?: NodeJS.Timeout }
+interface ExpiredPreview { sessionId: string; cleanupTimer: NodeJS.Timeout }
 export interface RuleSyncServiceOptions { now?: () => number; previewId?: () => string }
 
 function samePath(a: string, b: string): boolean {
@@ -30,6 +31,7 @@ function asSyncError(error: unknown): RuleSyncServiceError {
 /** Process-local state; RuleRepository is the only filesystem write boundary. */
 export class RuleSyncService {
   private readonly previews = new Map<string, StoredPreview>();
+  private readonly expiredPreviews = new Map<string, ExpiredPreview>();
   private readonly records = new Map<string, SyncRecord[]>();
   private readonly now: () => number;
   private readonly previewId: () => string;
@@ -40,6 +42,7 @@ export class RuleSyncService {
   }
 
   async createPreview(sessionId: string, request: CreateSyncPreviewRequest): Promise<SyncPreview> {
+    this.evictExpired();
     if (!sessionId || !request || typeof request.sourceRuleId !== "string" ||
       typeof request.sourceVersion !== "string" || !request.sourceVersion ||
       typeof request.targetRootId !== "string") {
@@ -59,6 +62,7 @@ export class RuleSyncService {
       const now = this.now();
       const id = this.previewId();
       if (!id || this.previews.has(id)) throw new RuleSyncServiceError("FAILED", "无法创建唯一预览标识。");
+      this.discardExpiredMarker(id);
       const syncSource: SyncSource = { id: source.id, rootId: source.rootId, path: source.relativePath,
         format: source.format, version: source.contentVersion, title: source.title };
       const preview: SyncPreview = {
@@ -70,18 +74,30 @@ export class RuleSyncService {
           contentVersion: target.contentVersion, currentContent: target.content },
         content: conversion.content, warnings: conversion.warnings, canConfirm: conversion.canConfirm,
       };
-      if (preview.canConfirm) this.previews.set(id, { sessionId, expiresAt: now + TTL,
+      if (preview.canConfirm) {
+        const stored: StoredPreview = { sessionId, expiresAt: now + TTL,
         preview: { ...preview, source: { ...preview.source }, target: { ...preview.target },
-          warnings: preview.warnings.map((warning) => ({ ...warning })) } });
+          warnings: preview.warnings.map((warning) => ({ ...warning })) } };
+        this.previews.set(id, stored);
+        stored.evictionTimer = setTimeout(() => this.expirePreview(id, stored), TTL);
+        stored.evictionTimer.unref();
+      }
       return preview;
     } catch (error) { throw asSyncError(error); }
   }
 
   async confirm(sessionId: string, previewId: string, isRootAuthorized: (rootId: string) => boolean): Promise<SyncRecord> {
     const stored = this.previews.get(previewId);
-    if (!stored || stored.sessionId !== sessionId) throw new RuleSyncServiceError("NOT_FOUND", "预览不存在或已被使用，请重新预览。");
+    if (!stored || stored.sessionId !== sessionId) {
+      const expired = this.expiredPreviews.get(previewId);
+      if (expired?.sessionId === sessionId) {
+        this.discardExpiredMarker(previewId);
+        throw new RuleSyncServiceError("PREVIEW_EXPIRED", "预览已过期，请重新预览。");
+      }
+      throw new RuleSyncServiceError("NOT_FOUND", "预览不存在或已被使用，请重新预览。");
+    }
     // Consume before any await to prevent two simultaneous confirmations.
-    this.previews.delete(previewId);
+    this.discardPreview(previewId, stored);
     const preview = stored.preview;
     try {
       if (this.now() >= stored.expiresAt) throw new RuleSyncServiceError("PREVIEW_EXPIRED", "预览已过期，请重新预览。");
@@ -117,7 +133,36 @@ export class RuleSyncService {
   }
 
   listRecords(sessionId: string): SyncRecord[] {
+    this.evictExpired();
     return (this.records.get(sessionId) ?? []).map((record) => ({ ...record, source: { ...record.source }, target: { ...record.target } }));
+  }
+
+  private discardPreview(id: string, stored: StoredPreview): void {
+    if (this.previews.get(id) !== stored) return;
+    this.previews.delete(id);
+    if (stored.evictionTimer) clearTimeout(stored.evictionTimer);
+  }
+
+  private expirePreview(id: string, stored: StoredPreview): void {
+    if (this.previews.get(id) !== stored) return;
+    this.discardPreview(id, stored);
+    const cleanupTimer = setTimeout(() => this.discardExpiredMarker(id), TTL);
+    cleanupTimer.unref();
+    this.expiredPreviews.set(id, { sessionId: stored.sessionId, cleanupTimer });
+  }
+
+  private discardExpiredMarker(id: string): void {
+    const marker = this.expiredPreviews.get(id);
+    if (!marker) return;
+    this.expiredPreviews.delete(id);
+    clearTimeout(marker.cleanupTimer);
+  }
+
+  private evictExpired(): void {
+    const now = this.now();
+    for (const [id, stored] of this.previews) {
+      if (now >= stored.expiresAt) this.expirePreview(id, stored);
+    }
   }
 
   private addRecord(sessionId: string, preview: SyncPreview, status: SyncRecord["status"], error?: RuleSyncServiceError): SyncRecord {

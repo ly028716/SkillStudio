@@ -40,6 +40,17 @@ test("preview is read-only, expires after five minutes, and hides the internal s
   await assert.rejects(service.confirm("internal-secret-session", preview.previewId, (id) => id === rootId), isCode("PREVIEW_EXPIRED"));
 });
 
+test("expired preview content is evicted before a new preview is stored", async (t) => {
+  const { repository, request } = await setup(t);
+  let now = Date.parse("2026-09-29T00:00:00.000Z");
+  const service = new RuleSyncService(repository, { now: () => now, previewId: () => "reusable-preview-id" });
+  const first = await service.createPreview("session-a", request);
+  now += 300_000;
+  const second = await service.createPreview("session-a", request);
+  assert.equal(second.previewId, first.previewId);
+  assert.equal(second.expiresAt, "2026-09-29T00:10:00.000Z");
+});
+
 test("one session can confirm only once and another session cannot use its preview", async (t) => {
   const { root, service, request, rootId } = await setup(t);
   const preview = await service.createPreview("session-a", request);
@@ -72,6 +83,17 @@ test("confirmation checks authorization for both source and target roots", async
   assert.equal(service.listRecords("session-a")[0]?.status, "failed");
   await assert.rejects(readFile(path.join(other, "target", "CLAUDE.md")), { code: "ENOENT" });
   assert.equal(await readFile(path.join(root, "AGENTS.md"), "utf8"), "source secret\n");
+});
+
+test("confirmation rejects revoked source-root authorization", async (t) => {
+  const { repository, service, request } = await setup(t);
+  const other = await mkdtemp(path.join(os.tmpdir(), "skillstudio-sync-source-auth-"));
+  t.after(async () => rm(other, { recursive: true, force: true }));
+  const targetRoot = await repository.addRoot(other);
+  const preview = await service.createPreview("session-a", { ...request, targetRootId: targetRoot.root.id });
+  await assert.rejects(service.confirm("session-a", preview.previewId, (id) => id === targetRoot.root.id), isCode("UNAUTHORIZED"));
+  assert.equal(service.listRecords("session-a")[0]?.status, "failed");
+  await assert.rejects(readFile(path.join(other, "target", "CLAUDE.md")), { code: "ENOENT" });
 });
 
 test("a normalized source-target identity is rejected before preview", async (t) => {
