@@ -47,6 +47,7 @@ function readSkill(content: string): { metadata: SkillMetadata; body: string; ne
   const opening = text.match(/^---(\r?\n)/);
   if (!opening) return blocking("Skill 缺少可识别的 frontmatter。");
   const newline = opening[1];
+  if (newline === undefined) return blocking("Skill frontmatter 换行无法可靠解析。");
   const afterOpening = text.slice(opening[0].length);
   const closing = /(?:^|\n)---\r?(?:\n|$)/.exec(afterOpening);
   if (!closing || closing.index === undefined) return blocking("Skill frontmatter 未闭合。");
@@ -59,7 +60,9 @@ function readSkill(content: string): { metadata: SkillMetadata; body: string; ne
     if (!line.trim() || /^\s*#/.test(line)) continue;
     const match = /^([A-Za-z][A-Za-z0-9_-]*):[ \t]*(.*)$/.exec(line);
     if (!match) return blocking("Skill frontmatter 包含无法可靠解析的字段。");
-    const [, field, raw] = match;
+    const field = match[1];
+    const raw = match[2];
+    if (field === undefined || raw === undefined) return blocking("Skill frontmatter 包含无法可靠解析的字段。");
     if (field === "name" || field === "description") {
       if (values.has(field)) return blocking(`Skill ${field} 字段重复。`, field);
       const parsed = parseScalar(raw);
