@@ -168,7 +168,43 @@ test("sync outcome copy distinguishes disk write, unchanged content and conflict
   assert.doesNotMatch(label("created"), /工具已加载/);
 });
 
-function syncActionHarness(overrides: Partial<ConnectorSessionClient> = {}) {
+test("sync records show newest first with paths, formats, status and failure reason but no body", () => {
+  const View = (syncPanel as Record<string, unknown>).SyncRecordsView as Parameters<typeof createElement>[0];
+  assert.equal(typeof View, "function");
+  const older: SyncRecord = { id: "older", time: "2026-09-29T09:00:00.000Z", source: preview.source,
+    target: { rootId: "workspace-a", relativePath: "target/CLAUDE.md", format: "claude" }, status: "created" };
+  const newer: SyncRecord = { id: "newer", time: "2026-09-30T09:00:00.000Z",
+    source: { ...preview.source, path: "secret-source/AGENTS.md", title: "private body sentinel" },
+    target: { rootId: "workspace-a", relativePath: "failed/AGENTS.md", format: "agents" },
+    status: "failed", errorCode: "CONFLICT", reason: "目标版本变化" };
+  const markup = renderToStaticMarkup(createElement(View, { records: [older, newer] }));
+  assert.ok(markup.indexOf("failed/AGENTS.md") < markup.indexOf("target/CLAUDE.md"));
+  assert.match(markup, /secret-source\/AGENTS\.md/);
+  assert.match(markup, /AGENTS\.md/);
+  assert.match(markup, /CLAUDE\.md/);
+  assert.match(markup, /同步失败/);
+  assert.match(markup, /目标文件已写入/);
+  assert.match(markup, /目标版本变化/);
+  assert.doesNotMatch(markup, /private body sentinel|工具已加载/);
+});
+
+test("sync records show an empty state", () => {
+  const View = (syncPanel as Record<string, unknown>).SyncRecordsView as Parameters<typeof createElement>[0];
+  assert.equal(typeof View, "function");
+  const markup = renderToStaticMarkup(createElement(View, { records: [] }));
+  assert.match(markup, /暂无同步记录/);
+});
+
+test("sync record restoration reads the active paired session", async () => {
+  const load = (library as Record<string, unknown>).loadSyncRecords as (api: ConnectorSessionClient) => Promise<SyncRecord[]>;
+  assert.equal(typeof load, "function");
+  const record: SyncRecord = { id: "saved", time: "2026-09-30T09:00:00.000Z", source: preview.source,
+    target: { rootId: "workspace-a", relativePath: "target/CLAUDE.md", format: "claude" }, status: "updated" };
+  const api = { getSyncRecords: async () => [record] } as unknown as ConnectorSessionClient;
+  assert.deepEqual(await load(api), [record]);
+});
+
+function syncActionHarness(overrides: Partial<ConnectorSessionClient> = {}, onConfirmSettled?: () => void) {
   const source: RuleDetail = { ...rules[1]!, content: "# Agent instructions" };
   const calls: string[] = [];
   let form = { rootId: "workspace-a", directory: "target", format: "claude" as const, skillName: "", skillDescription: "" };
@@ -185,10 +221,19 @@ function syncActionHarness(overrides: Partial<ConnectorSessionClient> = {}) {
   const dispatch = (action: unknown) => { state = reduce(state, action); };
   const actions = factory({ api, source, getForm: () => form, getState: () => state, dispatch,
     onComplete: () => calls.push("complete"), onCancel: () => calls.push("cancel"),
+    onConfirmSettled,
     onReloadSource: async () => { calls.push("reload"); throw new Error("offline"); } });
   return { actions, calls, get state() { return state as { preview: SyncPreview | null; stale: boolean; error: string; busy: string | null } },
     get form() { return form }, setForm(next: typeof form) { form = next; actions.formChanged(); } };
 }
+
+test("finished confirmation refreshes records even when the Connector rejects the write", async () => {
+  const harness = syncActionHarness({ confirmSync: async () => { harness.calls.push("confirm"); throw new Error("conflict"); } },
+    () => harness.calls.push("records"));
+  await harness.actions.createPreview();
+  await harness.actions.confirm();
+  assert.deepEqual(harness.calls, ["preview", "confirm", "records"]);
+});
 
 test("preview and cancel never call confirmation", async () => {
   const harness = syncActionHarness();

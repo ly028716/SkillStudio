@@ -48,6 +48,22 @@ export function syncOutcomeLabel(status: SyncRecord["status"]): string {
   }
 }
 
+export function SyncRecordsView({ records }: { records: SyncRecord[] }) {
+  const newestFirst = [...records].sort((a, b) => Date.parse(b.time) - Date.parse(a.time));
+  return <section className="create-panel" aria-label="最近同步记录">
+    <div className="create-panel-heading"><div><p className="eyebrow">SYNC HISTORY</p><h2>最近同步记录</h2></div></div>
+    <p className="sync-source">仅保留本次配对会话最近 100 条；Connector 重启后清空。记录只描述目标文件状态，不验证工具是否加载。</p>
+    {newestFirst.length === 0 ? <p className="empty-rules">暂无同步记录。</p> :
+      <ol className="sync-records">{newestFirst.map((record) => <li key={record.id} className="sync-record">
+        <time dateTime={record.time}>{record.time}</time>
+        <dl className="rule-metadata"><dt>源</dt><dd>{record.source.rootId} / {record.source.path} · {formatLabel[record.source.format]}</dd>
+          <dt>目标</dt><dd>{record.target.rootId} / {record.target.relativePath} · {formatLabel[record.target.format]}</dd>
+          <dt>状态</dt><dd>{syncOutcomeLabel(record.status)}</dd>
+          {(record.reason || record.errorCode) && <><dt>错误原因</dt><dd>{record.errorCode ? `${record.errorCode}：` : ""}{record.reason}</dd></>}</dl>
+      </li>)}</ol>}
+  </section>;
+}
+
 export interface SyncFormState { rootId: string; directory: string; format: RuleFormat; skillName: string; skillDescription: string; }
 export interface SyncPreviewState { preview: SyncPreview | null; busy: "preview" | "confirm" | null; stale: boolean; error: string; record: SyncRecord | null; }
 type SyncPreviewAction =
@@ -73,7 +89,7 @@ export function syncPreviewReducer(state: SyncPreviewState, action: SyncPreviewA
   }
 }
 
-export function createSyncActions({ api, source, getForm, getState, dispatch, onComplete, onCancel, onReloadSource }: {
+export function createSyncActions({ api, source, getForm, getState, dispatch, onComplete, onCancel, onReloadSource, onConfirmSettled }: {
   api: ConnectorSessionClient;
   source: RuleDetail;
   getForm(): SyncFormState;
@@ -82,6 +98,7 @@ export function createSyncActions({ api, source, getForm, getState, dispatch, on
   onComplete(record: SyncRecord): void;
   onCancel(): void;
   onReloadSource?: (() => Promise<void>) | undefined;
+  onConfirmSettled?: (() => void) | undefined;
 }) {
   // Keep action guards current even before React commits a batched reducer update.
   let currentState = getState();
@@ -113,7 +130,7 @@ export function createSyncActions({ api, source, getForm, getState, dispatch, on
         const detail = failure instanceof SyncRequestError ? failure.message
           : failure instanceof ConnectorUnavailableError ? "连接器不可用。" : "确认失败。";
         emit({ type: "confirmFailed", error: `${detail} 表单和当前预览已保留，请重新预览。` });
-      }
+      } finally { onConfirmSettled?.(); }
     },
     cancel() { if (currentState.busy === null) onCancel(); },
     async reloadSource() {
@@ -149,9 +166,10 @@ export interface SyncPreviewPanelProps {
   onComplete(record: SyncRecord): void;
   onCancel(): void;
   onReloadSource?(): Promise<void>;
+  onConfirmSettled?(): void;
 }
 
-export function SyncPreviewPanel({ api, source, roots, onComplete, onCancel, onReloadSource }: SyncPreviewPanelProps) {
+export function SyncPreviewPanel({ api, source, roots, onComplete, onCancel, onReloadSource, onConfirmSettled }: SyncPreviewPanelProps) {
   const [rootId, setRootId] = useState(roots[0]?.id ?? "");
   const [directory, setDirectory] = useState(".");
   const [format, setFormat] = useState<RuleFormat>(source.format);
@@ -162,7 +180,7 @@ export function SyncPreviewPanel({ api, source, roots, onComplete, onCancel, onR
   const [, setClock] = useState(0);
   const actions = createSyncActions({ api, source,
     getForm: () => ({ rootId, directory, format, skillName, skillDescription }), getState: () => state,
-    dispatch, onComplete, onCancel, onReloadSource });
+    dispatch, onComplete, onCancel, onReloadSource, onConfirmSettled });
 
   useEffect(() => {
     if (preview === null) return;
