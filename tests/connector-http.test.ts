@@ -10,6 +10,7 @@ import { createConnectorServer } from "../apps/connector/src/http/server.js";
 import { RuleRepository, RuleRepositoryError } from "../apps/connector/src/rules/repository.js";
 import { RuleSessionStore } from "../apps/connector/src/auth/sessions.js";
 import { RuleSyncService } from "../apps/connector/src/sync/service.js";
+import { ConnectorStateStore } from "../apps/connector/src/state/store.js";
 
 const reports: HarnessReport[] = ["codex", "hermes", "deepseek"].map((kind) => ({
   schemaVersion: "2026-09-10",
@@ -202,12 +203,14 @@ test("fails closed by default and bootstraps a session with a scanned authorized
         body: JSON.stringify({ roots: [root] }),
       });
       assert.equal(bootstrap.status, 201);
-      const body = await bootstrap.json() as { data: { sessionToken: string; roots: unknown[] } };
-      assert.equal(typeof body.data.sessionToken, "string");
+      const body = await bootstrap.json() as { data: { roots: unknown[] } };
+      const cookie = bootstrap.headers.get("set-cookie");
+      assert.match(cookie ?? "", /^skillstudio_session=[A-Za-z0-9_-]{40,}; HttpOnly; SameSite=Strict; Path=\/api; Max-Age=2592000$/);
+      assert.equal(JSON.stringify(body).includes("sessionToken"), false);
       assert.equal(body.data.roots.length, 1);
 
       const rules = await fetch(`${baseUrl}/api/rules`, {
-        headers: { Authorization: `Bearer ${body.data.sessionToken}` },
+        headers: { Cookie: cookie!.split(";")[0]! },
       });
       assert.equal(rules.status, 200);
       const listed = (await rules.json() as { data: RuleSummary[] }).data;
@@ -580,6 +583,74 @@ test("sync rejects malformed and oversized bodies and permits confirmation body 
   });
 });
 
+test("restores authorized browser sessions and roots across connector restarts without exposing tokens", async () => {
+  await withRuleRoot(async (root) => {
+    const dataDirectory = await mkdtemp(path.join(tmpdir(), "skillstudio-http-state-"));
+    try {
+      const create = () => createConnectorServer({ port: 0, bootstrapToken: "bootstrap-123", stateStore: new ConnectorStateStore(dataDirectory) });
+      const first = create();
+      await first.restore();
+      const firstPort = await first.listen();
+      const baseUrl = `http://127.0.0.1:${firstPort}`;
+      const bootstrapped = await fetch(`${baseUrl}/api/bootstrap`, {
+        method: "POST", headers: { Authorization: "Bearer bootstrap-123", "Content-Type": "application/json" },
+        body: JSON.stringify({ roots: [root] }),
+      });
+      assert.equal(bootstrapped.status, 201);
+      const cookie = bootstrapped.headers.get("set-cookie")!.split(";")[0]!;
+      const plaintextToken = cookie.slice("skillstudio_session=".length);
+      const durableState = await readFile(path.join(dataDirectory, "connector-state.json"), "utf8");
+      assert.equal(durableState.includes(plaintextToken), false);
+      assert.equal(durableState.includes("bootstrap-123"), false);
+      const initialData = (await bootstrapped.json() as { data: { roots: { id: string }[] } }).data;
+      const initialSession = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } });
+      assert.deepEqual((await initialSession.json() as { data: { roots: { id: string }[] } }).data.roots, initialData.roots);
+      const duplicateCookie = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: `${cookie}; ${cookie}` } });
+      assert.equal(duplicateCookie.status, 401);
+      const source = (await fetch(`${baseUrl}/api/rules`, { headers: { Cookie: cookie } }).then((response) => response.json()) as { data: RuleSummary[] }).data[0]!;
+      const previewResponse = await fetch(`${baseUrl}/api/sync/previews`, {
+        method: "POST", headers: { Cookie: cookie, "Content-Type": "application/json" },
+        body: JSON.stringify({ sourceRuleId: source.id, sourceVersion: source.contentVersion,
+          targetRootId: source.rootId, targetDirectory: "saved-sync", targetFormat: "agents" }),
+      });
+      const preview = (await previewResponse.json() as { data: SyncPreview }).data;
+      const confirmation = await fetch(`${baseUrl}/api/sync/previews/${preview.previewId}/confirm`, {
+        method: "POST", headers: { Cookie: cookie, "Content-Type": "application/json" },
+        body: JSON.stringify({ previewId: preview.previewId }),
+      });
+      assert.equal(confirmation.status, 200);
+      const ephemeralResponse = await fetch(`${baseUrl}/api/sync/previews`, {
+        method: "POST", headers: { Cookie: cookie, "Content-Type": "application/json" },
+        body: JSON.stringify({ sourceRuleId: source.id, sourceVersion: source.contentVersion,
+          targetRootId: source.rootId, targetDirectory: "ephemeral-sync", targetFormat: "agents" }),
+      });
+      const ephemeralPreview = (await ephemeralResponse.json() as { data: SyncPreview }).data;
+      await first.close();
+
+      const restarted = create();
+      await restarted.restore();
+      const restartedPort = await restarted.listen();
+      try {
+        const restoredSession = await fetch(`http://127.0.0.1:${restartedPort}/api/session`, { headers: { Cookie: cookie } });
+        assert.equal(restoredSession.status, 200);
+        const restoredRoots = (await restoredSession.json() as { data: { roots: { id: string }[] } }).data.roots;
+        assert.deepEqual(restoredRoots, initialData.roots);
+        const restoredRules = await fetch(`http://127.0.0.1:${restartedPort}/api/rules`, { headers: { Cookie: cookie } });
+        assert.equal(restoredRules.status, 200);
+        assert.equal((await restoredRules.json() as { data: RuleSummary[] }).data.length, 2);
+        const restoredHistory = await fetch(`http://127.0.0.1:${restartedPort}/api/sync/records`, { headers: { Cookie: cookie } });
+        assert.equal(restoredHistory.status, 200);
+        assert.equal((await restoredHistory.json() as { data: SyncRecord[] }).data.length, 1);
+        const stalePreview = await fetch(`http://127.0.0.1:${restartedPort}/api/sync/previews/${ephemeralPreview.previewId}/confirm`, {
+          method: "POST", headers: { Cookie: cookie, "Content-Type": "application/json" },
+          body: JSON.stringify({ previewId: ephemeralPreview.previewId }),
+        });
+        assert.equal(stalePreview.status, 404);
+      } finally { await restarted.close(); }
+    } finally { await rm(dataDirectory, { recursive: true, force: true }); }
+  });
+});
+
 test("accepts tool-rule as a read-only rule list filter", async () => {
   await withConnector(async (baseUrl) => {
     const response = await fetch(`${baseUrl}/api/rules?format=tool-rule`, { headers: syncHeaders() });
@@ -700,8 +771,8 @@ test("sync uses bootstrap issued session identity and root authorization", async
     try {
       const bootstrapped = await postSync(baseUrl, "/api/bootstrap", { roots: [root] }, "bootstrap-123");
       assert.equal(bootstrapped.status, 201);
-      const bootstrappedData = (await bootstrapped.json() as { data: { sessionToken: string; roots: { id: string }[] } }).data;
-      const headers = syncHeaders(bootstrappedData.sessionToken);
+      const bootstrappedData = (await bootstrapped.json() as { data: { roots: { id: string }[] } }).data;
+      const headers = { Cookie: bootstrapped.headers.get("set-cookie")!.split(";")[0]!, "Content-Type": "application/json" };
       const listed = await fetch(`${baseUrl}/api/rules`, { headers });
       const source = (await listed.json() as { data: RuleSummary[] }).data[0]!;
       const previewResponse = await fetch(`${baseUrl}/api/sync/previews`, {
@@ -785,10 +856,10 @@ test("test_bootstrap_registers_only_selected_suggestion_ids", async () => {
   await withSuggestedRoots(async (baseUrl, rules, home) => {
     const response = await pairSuggestedRoots(baseUrl, { roots: [], suggestionIds: ["claude-config"] });
     assert.equal(response.status, 201);
-    const data = (await response.json() as { data: { sessionToken: string; roots: { id: string; path: string }[] } }).data;
+    const data = (await response.json() as { data: { roots: { id: string; path: string }[] } }).data;
     assert.deepEqual(data.roots.map(({ path: rootPath }) => rootPath), [await realpath(path.join(home, ".claude"))]);
     assert.deepEqual(rules.listRules().map(({ relativePath }) => relativePath), ["rules/security.md"]);
-    const listed = await fetch(`${baseUrl}/api/rules`, { headers: { Authorization: `Bearer ${data.sessionToken}` } });
+    const listed = await fetch(`${baseUrl}/api/rules`, { headers: { Cookie: response.headers.get("set-cookie")!.split(";")[0]! } });
     assert.equal(listed.status, 200);
     assert.equal((await listed.json() as { data: RuleSummary[] }).data.length, 1);
   });
@@ -904,11 +975,11 @@ test("bootstrap rolls back selected candidates on unreadable root entries and re
     failRead = false;
     const retried = await pairSuggestedRoots(baseUrl, body);
     assert.equal(retried.status, 201);
-    const data = (await retried.json() as { data: { sessionToken: string; roots: { id: string }[] } }).data;
+    const data = (await retried.json() as { data: { roots: { id: string }[] } }).data;
     assert.equal(data.roots.length, 2);
     assert.equal(rules.listRoots().length, 2);
     assert.equal(rules.listRules().length, 2);
-    const sessionRules = await fetch(`${baseUrl}/api/rules`, { headers: { Authorization: `Bearer ${data.sessionToken}` } });
+    const sessionRules = await fetch(`${baseUrl}/api/rules`, { headers: { Cookie: retried.headers.get("set-cookie")!.split(";")[0]! } });
     assert.equal(sessionRules.status, 200);
     assert.equal((await sessionRules.json() as { data: RuleSummary[] }).data.length, 2);
     assert.equal((await pairSuggestedRoots(baseUrl, body)).status, 401);

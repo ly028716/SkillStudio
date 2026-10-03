@@ -9,6 +9,7 @@ import test from "node:test";
 import { RuleSessionStore } from "../apps/connector/src/auth/sessions.js";
 import { RuleRepository, type RuleRepositoryOptions } from "../apps/connector/src/rules/repository.js";
 import { RuleSyncService, RuleSyncServiceError } from "../apps/connector/src/sync/service.js";
+import { ConnectorStateStore } from "../apps/connector/src/state/store.js";
 
 async function setup(t: test.TestContext, options?: RuleRepositoryOptions) {
   const root = await mkdtemp(path.join(os.tmpdir(), "skillstudio-sync-"));
@@ -62,6 +63,31 @@ test("one session can confirm only once and another session cannot use its previ
   await assert.rejects(service.confirm("session-a", preview.previewId, () => true), isCode("NOT_FOUND"));
   assert.equal(service.listRecords("session-b").length, 0);
   assert.equal(JSON.stringify(record).includes("session-a"), false);
+});
+
+test("completed sync history survives service reconstruction while previews and content do not", async (t) => {
+  const { root, repository, request } = await setup(t);
+  const dataDirectory = await mkdtemp(path.join(os.tmpdir(), "skillstudio-sync-state-"));
+  t.after(async () => rm(dataDirectory, { recursive: true, force: true }));
+  const stateStore = new ConnectorStateStore(dataDirectory);
+  await stateStore.save({
+    roots: repository.exportRootGrants(),
+    sessions: [{ id: "session-persistent", tokenHash: "c".repeat(64), rootIds: [request.targetRootId] }],
+    syncRecords: [],
+  });
+  const service = new RuleSyncService(repository, { stateStore });
+  const preview = await service.createPreview("session-persistent", request);
+  await service.confirm("session-persistent", preview.previewId, () => true);
+
+  const serialized = await readFile(stateStore.filePath, "utf8");
+  assert.equal(serialized.includes("source secret"), false);
+  assert.equal(serialized.includes(preview.content), false);
+  assert.equal((JSON.parse(serialized) as { syncRecords: { records: { source: { title: string } }[] }[] }).syncRecords[0]?.records[0]?.source.title, "");
+  const restarted = new RuleSyncService(repository);
+  restarted.restoreHistory((await stateStore.load()).syncRecords, new Set(["session-persistent"]));
+  assert.equal(restarted.listRecords("session-persistent").length, 1);
+  assert.equal(restarted.listRecords("session-persistent")[0]?.source.title, "");
+  await assert.rejects(restarted.confirm("session-persistent", preview.previewId, () => true), isCode("NOT_FOUND"));
 });
 
 test("mutating the returned preview cannot change the server-side confirmed content or path", async (t) => {
@@ -162,14 +188,14 @@ test("unchanged targets are not rewritten and records keep only the newest 100 p
   assert.deepEqual(service.listRecords("session-b"), []);
 });
 
-test("session ID resolves only a valid Bearer session and is unrelated to bootstrap token", () => {
+test("session ID resolves only a valid Bearer session and is unrelated to bootstrap token", async () => {
   const store = new RuleSessionStore("bootstrap-secret");
   const request = (token?: string) => ({ headers: token ? { authorization: `Bearer ${token}` } : {} }) as IncomingMessage;
   assert.equal(store.getSessionId(request()), null);
   assert.equal(store.getSessionId(request("bootstrap-secret")), null);
   const reservation = store.reserveBootstrap(request("bootstrap-secret"));
   assert.ok(reservation);
-  const bearer = store.commitBootstrap(reservation, ["root-a"]);
+  const bearer = await store.commitBootstrap(reservation, ["root-a"]);
   assert.ok(bearer);
   const sessionId = store.getSessionId(request(bearer));
   assert.ok(sessionId);

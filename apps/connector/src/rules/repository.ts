@@ -6,6 +6,7 @@ import path from "node:path";
 import { CONTRACT_SCHEMA_VERSION, type CreateRuleRequest, type RuleDetail, type RuleFormat, type RuleRoot, type RuleScanIssue, type RuleScanResult, type RuleSummary, type RuleWriteConflict, type UpdateRuleRequest } from "@skillstudio/contracts";
 
 import { classifyRuleFile, getRuleToolStatus, summarizeRuleContent, type RuleRootDiscoveryProfile } from "./formats.js";
+import type { PersistedRootGrant } from "../state/store.js";
 
 const MAX_RULES = 10_000;
 const MAX_VISITED_ENTRIES = 50_000;
@@ -16,6 +17,8 @@ const SKIPPED_DIRECTORIES = new Set([".git", "node_modules"]);
 interface RootState {
   root: RuleRoot;
   discoveryProfile: RuleRootDiscoveryProfile;
+  dev: bigint;
+  ino: bigint;
   rules: Map<string, RuleSummary>;
 }
 
@@ -87,8 +90,8 @@ function issue(code: string, message: string, relativePath?: string): RuleScanIs
   };
 }
 
-function sameFileIdentity(first: { dev: number; ino: number }, second: { dev: number; ino: number }): boolean {
-  return first.dev === second.dev && first.ino === second.ino;
+function sameFileIdentity(first: { dev: number | bigint; ino: number | bigint }, second: { dev: number | bigint; ino: number | bigint }): boolean {
+  return String(first.dev) === String(second.dev) && String(first.ino) === String(second.ino);
 }
 
 /**
@@ -177,6 +180,37 @@ export class RuleRepository {
     return [...this.roots.values()].map(({ root }) => ({ ...root }));
   }
 
+  exportRootGrants(): PersistedRootGrant[] {
+    return [...this.roots.values()].map(({ root, discoveryProfile, dev, ino }) => ({
+      id: root.id, path: root.path, profile: discoveryProfile, dev: String(dev), ino: String(ino),
+    }));
+  }
+
+  async restoreRoots(grants: PersistedRootGrant[]): Promise<Set<string>> {
+    const restored = new Set<string>();
+    for (const grant of grants) {
+      try {
+        if (!path.isAbsolute(grant.path) || !/^\d+$/.test(grant.dev) || !/^\d+$/.test(grant.ino)) continue;
+        const current = await lstat(grant.path, { bigint: true });
+        if (!current.isDirectory() || current.isSymbolicLink() || await realpath(grant.path) !== grant.path
+          || !sameFileIdentity(current, { dev: BigInt(grant.dev), ino: BigInt(grant.ino) })) continue;
+        if (this.roots.has(grant.id)) continue;
+        const root: RuleRoot = { schemaVersion: CONTRACT_SCHEMA_VERSION, id: grant.id, path: grant.path };
+        const state: RootState = { root, discoveryProfile: grant.profile, dev: BigInt(grant.dev), ino: BigInt(grant.ino), rules: new Map() };
+        this.roots.set(root.id, state);
+        const scan = await this.scan(root.id);
+        if (scan.issues.some(({ code, relativePath }) => code === "UNREADABLE_DIRECTORY" && relativePath === ".")) {
+          this.roots.delete(root.id);
+          continue;
+        }
+        restored.add(root.id);
+      } catch {
+        this.roots.delete(grant.id);
+      }
+    }
+    return restored;
+  }
+
   async addRoot(inputPath: string, discoveryProfile: RuleRootDiscoveryProfile = "project"): Promise<RuleScanResult> {
     if (!["project", "claude-user", "codex-user", "agent-skills-user", "trae-user", "workbuddy-user", "deepseek-harness-user"].includes(discoveryProfile)) {
       throw new RuleRepositoryError("INVALID_REQUEST", "规则目录发现配置无效。");
@@ -216,12 +250,13 @@ export class RuleRepository {
       }
     }
 
+    const canonicalStat = await lstat(canonicalPath, { bigint: true });
     const root: RuleRoot = {
       schemaVersion: CONTRACT_SCHEMA_VERSION,
       id: randomUUID(),
       path: canonicalPath,
     };
-    this.roots.set(root.id, { root, discoveryProfile, rules: new Map() });
+    this.roots.set(root.id, { root, discoveryProfile, dev: canonicalStat.dev, ino: canonicalStat.ino, rules: new Map() });
     try {
       const scan = await this.scan(root.id);
       if (scan.issues.some(({ code, relativePath }) => code === "UNREADABLE_DIRECTORY" && relativePath === ".")) {
@@ -247,7 +282,9 @@ export class RuleRepository {
     // A root itself may have been replaced since it was registered.
     try {
       const currentRoot = await realpath(state.root.path);
-      if (currentRoot !== state.root.path || !(await lstat(state.root.path)).isDirectory()) {
+      const current = await lstat(state.root.path, { bigint: true });
+      if (currentRoot !== state.root.path || !current.isDirectory() || current.isSymbolicLink()
+        || !sameFileIdentity(current, state)) {
         throw new Error("root changed");
       }
     } catch {
@@ -359,7 +396,7 @@ export class RuleRepository {
 
       const filePath = path.join(state.root.path, ...rule.relativePath.split("/"));
       try {
-        const currentRoot = await realpath(state.root.path);
+        const currentRoot = await assertRootAvailable(state.root.path, state);
         if (currentRoot !== state.root.path) {
           throw new RuleRepositoryError("PATH_OUTSIDE_ROOT", "规则文件已移动到授权目录之外。");
         }
@@ -393,7 +430,7 @@ export class RuleRepository {
 
     const segments = validateRelativeDirectory(relativeDirectory);
     assertWriteTargetClassification(state, segments, format);
-    const root = await assertRootAvailable(state.root.path);
+    const root = await assertRootAvailable(state.root.path, state);
     let directory = root;
     let missingParent = false;
     for (const segment of segments) {
@@ -444,7 +481,7 @@ export class RuleRepository {
     const filePath = path.join(state.root.path, ...segments, fileName);
 
     return this.withWriteLock(filePath, async () => {
-      const root = await assertRootAvailable(state.root.path);
+      const root = await assertRootAvailable(state.root.path, state);
       const initial = await this.inspectSyncTarget(request.rootId, request.relativeDirectory, request.format);
       if (initial.contentVersion !== request.expectedVersion) throw syncTargetConflict(initial);
 
@@ -482,7 +519,7 @@ export class RuleRepository {
           await handle.close();
         }
 
-        await assertRootAvailable(root);
+        await assertRootAvailable(root, state);
         let checkedParent = root;
         for (const segment of segments) {
           checkedParent = path.join(checkedParent, segment);
@@ -530,7 +567,7 @@ export class RuleRepository {
         throw new RuleRepositoryError("ROOT_UNAVAILABLE", "规则文件保存失败，原文件保持不变。");
       }
 
-      await assertRootAvailable(root);
+      await assertRootAvailable(root, state);
       for (let index = 0, parent = root; index < segments.length; index += 1) {
         parent = path.join(parent, segments[index]!);
         await assertSafeDirectory(root, parent);
@@ -554,7 +591,7 @@ export class RuleRepository {
 
     const relativeDirectory = validateRelativeDirectory(request.relativeDirectory);
     assertWriteTargetClassification(state, relativeDirectory, request.format);
-    const root = await assertRootAvailable(state.root.path);
+    const root = await assertRootAvailable(state.root.path, state);
     let directory = root;
     for (const segment of relativeDirectory) {
       directory = path.join(directory, segment);
@@ -617,7 +654,7 @@ export class RuleRepository {
     const initial = state.rules.get(id)!;
     const filePath = path.join(state.root.path, ...initial.relativePath.split("/"));
     return this.withWriteLock(filePath, async () => {
-      const root = await assertRootAvailable(state.root.path);
+      const root = await assertRootAvailable(state.root.path, state);
       await assertRuleLocation(state, initial, filePath);
       const current = await readRuleContent(root, filePath, this.options.beforeSecureOpenForTests);
       const version = contentVersion(current.content);
@@ -644,7 +681,7 @@ export class RuleRepository {
 
         // Check again after the temporary file is durable, immediately before
         // replacement, so external edits made during the write are detected.
-        await assertRootAvailable(root);
+        await assertRootAvailable(root, state);
         await assertSafeDirectory(root, directory);
         await assertRuleLocation(state, initial, filePath);
         const latest = await readRuleContent(root, filePath, this.options.beforeSecureOpenForTests);
@@ -763,11 +800,12 @@ function fileNameForFormat(format: RuleFormat): RuleSummary["fileName"] {
   return format === "skill" ? "SKILL.md" : format === "claude" ? "CLAUDE.md" : "AGENTS.md";
 }
 
-async function assertRootAvailable(rootPath: string): Promise<string> {
+async function assertRootAvailable(rootPath: string, identity?: { dev: bigint; ino: bigint }): Promise<string> {
   try {
     const canonical = await realpath(rootPath);
-    const rootStat = await lstat(rootPath);
-    if (canonical !== rootPath || !rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error("root changed");
+    const rootStat = await lstat(rootPath, { bigint: true });
+    if (canonical !== rootPath || !rootStat.isDirectory() || rootStat.isSymbolicLink()
+      || (identity !== undefined && !sameFileIdentity(rootStat, identity))) throw new Error("root changed");
     return canonical;
   } catch {
     throw new RuleRepositoryError("ROOT_UNAVAILABLE", "授权目录已移动或无法读取。");

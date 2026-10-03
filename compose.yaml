@@ -9,6 +9,7 @@ services:
       SKILLSTUDIO_BOOTSTRAP_TOKEN: ${SKILLSTUDIO_BOOTSTRAP_TOKEN:?Set SKILLSTUDIO_BOOTSTRAP_TOKEN in .env}
       SKILLSTUDIO_HOST: 0.0.0.0
       SKILLSTUDIO_PORT: "4317"
+      SKILLSTUDIO_DATA_DIR: /var/lib/skillstudio
     volumes:
       - type: bind
         source: .
@@ -31,6 +32,9 @@ services:
       - type: bind
         source: ${SKILLSTUDIO_HOST_HOME:?Set SKILLSTUDIO_HOST_HOME in .env}/.dsh
         target: /root/.dsh
+      - type: volume
+        source: skillstudio-data
+        target: /var/lib/skillstudio
     expose:
       - "4317"
     healthcheck:
@@ -56,3 +60,6 @@ services:
       timeout: 3s
       retries: 6
     restart: unless-stopped
+
+volumes:
+  skillstudio-data:

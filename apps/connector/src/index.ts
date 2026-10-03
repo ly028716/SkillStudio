@@ -6,6 +6,7 @@ import { RuleSessionStore } from "./auth/sessions.js";
 import { createConnectorServer } from "./http/server.js";
 import { parseConnectorPort } from "./port.js";
 import { RuleRepository } from "./rules/repository.js";
+import { ConnectorStateStore, connectorDataDirectory } from "./state/store.js";
 
 const nonExecutingDiscoveryPort: HarnessDiscoveryPort = {
   find: async () => null,
@@ -29,8 +30,12 @@ const connector = createConnectorServer({
   harnesses,
   rules: new RuleRepository(),
   sessions: new RuleSessionStore(process.env.SKILLSTUDIO_BOOTSTRAP_TOKEN),
+  stateStore: new ConnectorStateStore(connectorDataDirectory()),
 });
 
-void connector.listen().then((listeningPort) => {
+void connector.restore().then(() => connector.listen()).then((listeningPort) => {
   process.stdout.write(`SkillStudio connector listening on http://127.0.0.1:${listeningPort}\n`);
+}).catch((error: unknown) => {
+  process.stderr.write(`SkillStudio connector startup failed: ${error instanceof Error ? error.message : "state restoration failed"}\n`);
+  process.exitCode = 1;
 });

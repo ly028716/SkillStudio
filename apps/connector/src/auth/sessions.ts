@@ -1,12 +1,39 @@
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { performance } from "node:perf_hooks";
+import type { PersistedSession } from "../state/store.js";
 
-function bearerToken(request: IncomingMessage): string | null {
-  const value = request.headers.authorization;
-  if (typeof value !== "string" || !value.startsWith("Bearer ")) return null;
-  const token = value.slice("Bearer ".length);
-  return token === "" ? null : token;
+export const SESSION_COOKIE_NAME = "skillstudio_session";
+export const SESSION_COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 30;
+
+function sessionHash(token: string): string { return createHash("sha256").update(token).digest("hex"); }
+
+function sessionCredential(request: IncomingMessage): string | null {
+  const authorization = request.headers.authorization;
+  let bearer: string | null = null;
+  if (authorization !== undefined) {
+    if (typeof authorization !== "string" || !/^Bearer [A-Za-z0-9._~-]{1,256}$/.test(authorization)) return null;
+    bearer = authorization.slice(7);
+  }
+  const cookieHeader = request.headers.cookie;
+  let cookie: string | null = null;
+  if (cookieHeader !== undefined) {
+    if (typeof cookieHeader !== "string") return null;
+    let matches = 0;
+    for (const part of cookieHeader.split(";")) {
+      const separator = part.indexOf("=");
+      if (separator < 0) { if (part.trim() === "") continue; return null; }
+      const name = part.slice(0, separator).trim();
+      const value = part.slice(separator + 1).trim();
+      if (name !== SESSION_COOKIE_NAME) continue;
+      matches += 1;
+      if (!/^[A-Za-z0-9_-]{16,256}$/.test(value)) return null;
+      cookie = value;
+    }
+    if (matches > 1) return null;
+  }
+  if (bearer !== null && cookie !== null && bearer !== cookie) return null;
+  return bearer ?? cookie;
 }
 
 function matches(left: string, right: string): boolean {
@@ -15,45 +42,53 @@ function matches(left: string, right: string): boolean {
   return leftBytes.length === rightBytes.length && timingSafeEqual(leftBytes, rightBytes);
 }
 
-/** In-memory local sessions issued from a caller-provided bootstrap credential. */
+/** Local sessions; only a one-way digest is written to durable state. */
 export class RuleSessionStore {
   private readonly sessions = new Map<string, { id: string; rootIds: Set<string> }>();
   private bootstrapState: "ready" | "reserved" | "used" = "ready";
   private reservation: symbol | undefined;
   private readonly issuedAt: number;
   private readonly now: () => number;
+  private persistSessions?: (sessions: PersistedSession[]) => Promise<void>;
 
-  constructor(
-    private readonly bootstrapToken: string | undefined,
-    options: { now?: () => number } = {},
-  ) {
+  constructor(private readonly bootstrapToken: string | undefined, options: { now?: () => number } = {}) {
     this.now = options.now ?? (() => performance.now());
     this.issuedAt = this.now();
   }
 
+  setPersistence(callback: (sessions: PersistedSession[]) => Promise<void>): void { this.persistSessions = callback; }
+
+  restore(sessions: PersistedSession[], validRootIds: Set<string>): void {
+    this.sessions.clear();
+    for (const session of sessions) {
+      const rootIds = session.rootIds.filter((id) => validRootIds.has(id));
+      if (rootIds.length) this.sessions.set(session.tokenHash, { id: session.id, rootIds: new Set(rootIds) });
+    }
+  }
+
+  exportPersistedSessions(): PersistedSession[] {
+    return [...this.sessions.entries()].map(([tokenHash, session]) => ({ id: session.id, tokenHash, rootIds: [...session.rootIds] }));
+  }
+
   isAuthorized(request: IncomingMessage): boolean {
-    const token = bearerToken(request);
-    return token !== null && this.sessions.has(token);
+    const token = sessionCredential(request);
+    return token !== null && this.sessions.has(sessionHash(token));
   }
 
   isAuthorizedForRoot(request: IncomingMessage, rootId: string): boolean {
-    const token = bearerToken(request);
-    return token !== null && (this.sessions.get(token)?.rootIds.has(rootId) ?? false);
+    const token = sessionCredential(request);
+    return token !== null && (this.sessions.get(sessionHash(token))?.rootIds.has(rootId) ?? false);
   }
 
-  /** Stable opaque identity for an active Bearer session; never return the token. */
   getSessionId(request: IncomingMessage): string | null {
-    const token = bearerToken(request);
-    return token === null ? null : this.sessions.get(token)?.id ?? null;
+    const token = sessionCredential(request);
+    return token === null ? null : this.sessions.get(sessionHash(token))?.id ?? null;
   }
 
   canBootstrap(request: IncomingMessage): boolean {
-    const token = bearerToken(request);
-    return this.bootstrapState === "ready"
-      && this.bootstrapToken !== undefined
-      && token !== null
-      && this.now() - this.issuedAt < 60_000
-      && matches(token, this.bootstrapToken);
+    const token = request.headers.authorization?.startsWith("Bearer ") ? sessionCredential(request) : null;
+    return this.bootstrapState === "ready" && this.bootstrapToken !== undefined && token !== null
+      && this.now() - this.issuedAt < 60_000 && matches(token, this.bootstrapToken);
   }
 
   reserveBootstrap(request: IncomingMessage): symbol | null {
@@ -64,13 +99,16 @@ export class RuleSessionStore {
     return reservation;
   }
 
-  commitBootstrap(reservation: symbol, rootIds: string[] = []): string | null {
+  async commitBootstrap(reservation: symbol, rootIds: string[] = []): Promise<string | null> {
     if (this.bootstrapState !== "reserved" || this.reservation !== reservation) return null;
     if (this.now() - this.issuedAt >= 60_000) return null;
     this.bootstrapState = "used";
     this.reservation = undefined;
-    const token = randomUUID();
-    this.sessions.set(token, { id: randomUUID(), rootIds: new Set(rootIds) });
+    const token = randomBytes(32).toString("base64url");
+    const tokenHash = sessionHash(token);
+    this.sessions.set(tokenHash, { id: randomUUID(), rootIds: new Set(rootIds) });
+    try { await this.persistSessions?.(this.exportPersistedSessions()); }
+    catch (error) { this.sessions.delete(tokenHash); this.bootstrapState = "ready"; throw error; }
     return token;
   }
 

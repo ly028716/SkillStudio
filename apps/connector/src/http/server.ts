@@ -11,12 +11,13 @@ import {
   createHarnessesService,
   type HarnessesService,
 } from "../harnesses/service.js";
-import { RuleSessionStore } from "../auth/sessions.js";
+import { RuleSessionStore, SESSION_COOKIE_MAX_AGE_SECONDS, SESSION_COOKIE_NAME } from "../auth/sessions.js";
 import { listToolAdapters } from "../adapters/registry.js";
 import { RuleRepository, RuleRepositoryError } from "../rules/repository.js";
 import { RuleSyncService, RuleSyncServiceError } from "../sync/service.js";
 import { inspectRootSuggestions, resolveRootSuggestionPaths, type RootSuggestionCandidate } from "../rules/root-suggestions.js";
 import type { RuleRootDiscoveryProfile } from "../rules/formats.js";
+import { ConnectorStateStore } from "../state/store.js";
 
 const LOOPBACK_ADDRESS = "127.0.0.1";
 const JSON_HEADERS = {
@@ -36,6 +37,7 @@ interface ConnectorServerOptions {
   isRuleSessionAuthorized?: (request: IncomingMessage) => boolean;
   isRuleRootAuthorized?: (request: IncomingMessage, rootId: string) => boolean;
   sessions?: RuleSessionStore;
+  stateStore?: ConnectorStateStore;
   bootstrapToken?: string;
   homeDirectory?: string;
   claudeConfigDirectory?: string;
@@ -46,11 +48,12 @@ interface ConnectorServerOptions {
 export interface ConnectorServer {
   listen(): Promise<number>;
   close(): Promise<void>;
+  restore(): Promise<void>;
   address(): AddressInfo;
 }
 
-function writeJson(response: import("node:http").ServerResponse, status: number, body: unknown): void {
-  response.writeHead(status, JSON_HEADERS);
+function writeJson(response: import("node:http").ServerResponse, status: number, body: unknown, extraHeaders: Record<string, string> = {}): void {
+  response.writeHead(status, { ...JSON_HEADERS, ...extraHeaders });
   response.end(JSON.stringify(body));
 }
 
@@ -254,6 +257,13 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
   const sessions = options.sessions ?? new RuleSessionStore(options.bootstrapToken);
   const suggestions = resolveRootSuggestionPaths(options.homeDirectory ?? homedir(), options.claudeConfigDirectory ?? process.env.CLAUDE_CONFIG_DIR);
   const sync = options.sync ?? new RuleSyncService(rules);
+  const stateStore = options.stateStore;
+  if (stateStore) {
+    sessions.setPersistence((persistedSessions) => stateStore.update((current) => ({
+      ...current, roots: rules.exportRootGrants(), sessions: persistedSessions,
+    })));
+    sync.setPersistence((syncRecords) => stateStore.update((current) => ({ ...current, syncRecords })));
+  }
   const isRuleSessionAuthorized = options.isRuleSessionAuthorized ?? ((request) => sessions.isAuthorized(request));
   const isRuleRootAuthorized = options.isRuleRootAuthorized ?? ((request, rootId) => sessions.isAuthorizedForRoot(request, rootId));
   const server = createServer(async (request, response) => {
@@ -281,14 +291,16 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
           return;
         }
         const registration = await addBootstrapRoots(rules, body.roots, body.suggestionIds ?? [], suggestions, options.afterCandidateInspectionForTests);
-        const sessionToken = sessions.commitBootstrap(reservation, registration.rootIds);
+        const sessionToken = await sessions.commitBootstrap(reservation, registration.rootIds);
         if (sessionToken === null) {
           await rollbackRoots(rules, registration.rootIds);
           sessions.abortBootstrap(reservation);
           writeJson(response, 401, unauthorized(id));
           return;
         }
-        writeJson(response, 201, createEnvelope(id, { sessionToken, roots: registration.scans.map((scan) => scan.root) }));
+        writeJson(response, 201, createEnvelope(id, { roots: registration.scans.map((scan) => scan.root) }), {
+          "Set-Cookie": `${SESSION_COOKIE_NAME}=${sessionToken}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=${SESSION_COOKIE_MAX_AGE_SECONDS}`,
+        });
       } catch (error) {
         sessions.abortBootstrap(reservation);
         writeJson(response, 400, error instanceof RuleRepositoryError && error.code === "INVALID_REQUEST"
@@ -442,6 +454,13 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
       return;
     }
 
+    if (pathname === "/api/session") {
+      if (!isRuleSessionAuthorized(request)) { writeJson(response, 401, unauthorized(id)); return; }
+      const roots = rules.listRoots().filter(({ id: rootId }) => isRuleRootAuthorized(request, rootId));
+      writeJson(response, 200, createEnvelope(id, { roots }));
+      return;
+    }
+
     if (pathname === "/api/rules") {
       if (!isRuleSessionAuthorized(request)) {
         writeJson(response, 401, unauthorized(id));
@@ -503,6 +522,16 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
   return {
     listen: () => listen(server, options.port, options.host ?? LOOPBACK_ADDRESS),
     close: () => close(server),
+    async restore() {
+      if (!stateStore) return;
+      const snapshot = await stateStore.load();
+      const validRootIds = await rules.restoreRoots(snapshot.roots);
+      sessions.restore(snapshot.sessions, validRootIds);
+      const validSessions = sessions.exportPersistedSessions();
+      const validSessionIds = new Set(validSessions.map(({ id: sessionId }) => sessionId));
+      sync.restoreHistory(snapshot.syncRecords, validSessionIds);
+      await stateStore.save({ roots: rules.exportRootGrants(), sessions: validSessions, syncRecords: sync.exportPersistedHistory() });
+    },
     address: () => {
       const address = server.address();
       if (address === null || typeof address === "string") {

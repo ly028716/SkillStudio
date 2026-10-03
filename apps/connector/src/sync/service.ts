@@ -3,6 +3,7 @@ import path from "node:path";
 import { CONTRACT_SCHEMA_VERSION, type CreateSyncPreviewRequest, type SyncPreview, type SyncRecord, type SyncSource } from "@skillstudio/contracts";
 import { convertRule } from "../rules/converters.js";
 import { RuleRepository, RuleRepositoryError } from "../rules/repository.js";
+import type { ConnectorStateStore, PersistedSyncHistory } from "../state/store.js";
 
 const TTL = 300_000;
 const MAX_BYTES = 1024 * 1024;
@@ -14,7 +15,7 @@ export class RuleSyncServiceError extends Error {
 
 interface StoredPreview { sessionId: string; expiresAt: number; preview: SyncPreview; evictionTimer?: NodeJS.Timeout }
 interface ExpiredPreview { sessionId: string; cleanupTimer: NodeJS.Timeout }
-export interface RuleSyncServiceOptions { now?: () => number; previewId?: () => string }
+export interface RuleSyncServiceOptions { now?: () => number; previewId?: () => string; stateStore?: ConnectorStateStore }
 
 function samePath(a: string, b: string): boolean {
   const left = path.normalize(path.resolve(a));
@@ -35,10 +36,30 @@ export class RuleSyncService {
   private readonly records = new Map<string, SyncRecord[]>();
   private readonly now: () => number;
   private readonly previewId: () => string;
+  private persistHistory?: (histories: PersistedSyncHistory[]) => Promise<void>;
 
   constructor(private readonly repository: RuleRepository, options: RuleSyncServiceOptions = {}) {
     this.now = options.now ?? Date.now;
     this.previewId = options.previewId ?? randomUUID;
+    if (options.stateStore) this.persistHistory = async (histories) => options.stateStore!.update((current) => ({ ...current, syncRecords: histories }));
+  }
+
+  setPersistence(callback: (histories: PersistedSyncHistory[]) => Promise<void>): void { this.persistHistory = callback; }
+
+  restoreHistory(histories: PersistedSyncHistory[], validSessionIds: Set<string>): void {
+    this.records.clear();
+    for (const history of histories) if (validSessionIds.has(history.sessionId)) {
+      this.records.set(history.sessionId, history.records.map((record) => ({ ...record, source: { ...record.source }, target: { ...record.target } })));
+    }
+    // Preview maps are deliberately never restored.
+    this.previews.clear();
+    this.expiredPreviews.clear();
+  }
+
+  exportPersistedHistory(): PersistedSyncHistory[] {
+    return [...this.records.entries()].map(([sessionId, records]) => ({ sessionId, records: records.map((record) => ({
+      ...record, source: { ...record.source, title: "" }, target: { ...record.target },
+    })) }));
   }
 
   async createPreview(sessionId: string, request: CreateSyncPreviewRequest): Promise<SyncPreview> {
@@ -124,10 +145,10 @@ export class RuleSyncService {
           format: preview.target.format, content: preview.content, expectedVersion: preview.target.contentVersion });
         status = preview.target.contentVersion === null ? "created" : "updated";
       }
-      return this.addRecord(sessionId, preview, status);
+      return await this.addRecord(sessionId, preview, status);
     } catch (error) {
       const failure = asSyncError(error);
-      this.addRecord(sessionId, preview, failure.code === "CONFLICT" ? "conflict" : "failed", failure);
+      await this.addRecord(sessionId, preview, failure.code === "CONFLICT" ? "conflict" : "failed", failure);
       throw failure;
     }
   }
@@ -165,7 +186,7 @@ export class RuleSyncService {
     }
   }
 
-  private addRecord(sessionId: string, preview: SyncPreview, status: SyncRecord["status"], error?: RuleSyncServiceError): SyncRecord {
+  private async addRecord(sessionId: string, preview: SyncPreview, status: SyncRecord["status"], error?: RuleSyncServiceError): Promise<SyncRecord> {
     const record: SyncRecord = { id: preview.previewId, time: new Date(this.now()).toISOString(), source: { ...preview.source },
       target: { rootId: preview.target.rootId, relativePath: preview.target.relativePath, format: preview.target.format },
       status, ...(error ? { errorCode: error.code, reason: error.message } : {}) };
@@ -173,6 +194,7 @@ export class RuleSyncService {
     records.unshift(record);
     if (records.length > 100) records.length = 100;
     this.records.set(sessionId, records);
+    await this.persistHistory?.(this.exportPersistedHistory());
     return { ...record, source: { ...record.source }, target: { ...record.target } };
   }
 }
