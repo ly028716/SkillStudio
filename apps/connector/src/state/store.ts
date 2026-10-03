@@ -8,13 +8,16 @@ import type { RuleRootDiscoveryProfile } from "../rules/formats.js";
 
 const STATE_VERSION = 1;
 const MAX_RECORDS_PER_SESSION = 100;
+/** Matches the browser session cookie lifetime. */
+export const SESSION_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
 export const SYNC_HISTORY_PERSISTENCE_WARNING = "目标已成功写入，但同步历史未能持久保存。";
 const profiles = new Set<RuleRootDiscoveryProfile>([
   "project", "claude-user", "codex-user", "agent-skills-user", "trae-user", "workbuddy-user", "deepseek-harness-user",
 ]);
 
 export interface PersistedRootGrant { id: string; path: string; profile: RuleRootDiscoveryProfile; dev: string; ino: string }
-export interface PersistedSession { id: string; tokenHash: string; rootIds: string[] }
+/** expiresAt is optional only for backwards-compatible v1 snapshots written before server expiry was persisted. */
+export interface PersistedSession { id: string; tokenHash: string; rootIds: string[]; expiresAt?: number }
 export interface PersistedSyncHistory { sessionId: string; records: SyncRecord[] }
 export interface ConnectorStateSnapshot { roots: PersistedRootGrant[]; sessions: PersistedSession[]; syncRecords: PersistedSyncHistory[] }
 
@@ -45,7 +48,7 @@ function validSyncRecord(value: unknown): value is SyncRecord {
     && (value.reason === undefined || typeof value.reason === "string");
 }
 
-function validateSnapshot(value: unknown): ConnectorStateSnapshot {
+function validateSnapshot(value: unknown, now: number): { snapshot: ConnectorStateSnapshot; needsRewrite: boolean } {
   if (!isObject(value) || !exactKeys(value, ["version", "roots", "sessions", "syncRecords"])
     || value.version !== STATE_VERSION || !Array.isArray(value.roots) || !Array.isArray(value.sessions) || !Array.isArray(value.syncRecords)) {
     throw new Error("Connector state is corrupt or uses an unsupported schema version.");
@@ -66,16 +69,20 @@ function validateSnapshot(value: unknown): ConnectorStateSnapshot {
   const sessions: PersistedSession[] = [];
   const sessionIds = new Set<string>();
   const hashes = new Set<string>();
+  let needsRewrite = false;
   for (const candidate of value.sessions) {
-    if (!isObject(candidate) || !exactKeys(candidate, ["id", "tokenHash", "rootIds"])
+    if (!isObject(candidate) || !exactKeys(candidate, ["id", "tokenHash", "rootIds", "expiresAt"])
       || typeof candidate.id !== "string" || candidate.id.length === 0
       || typeof candidate.tokenHash !== "string" || !/^[a-f0-9]{64}$/.test(candidate.tokenHash)
+      || (candidate.expiresAt !== undefined && (typeof candidate.expiresAt !== "number" || !Number.isSafeInteger(candidate.expiresAt) || candidate.expiresAt <= 0))
       || !Array.isArray(candidate.rootIds) || candidate.rootIds.length === 0
       || !candidate.rootIds.every((id) => typeof id === "string" && rootIds.has(id))) throw new Error("Connector state contains an invalid session grant.");
     if (sessionIds.has(candidate.id) || hashes.has(candidate.tokenHash) || new Set(candidate.rootIds).size !== candidate.rootIds.length) throw new Error("Connector state contains duplicate session grants.");
     sessionIds.add(candidate.id);
     hashes.add(candidate.tokenHash);
-    sessions.push({ id: candidate.id, tokenHash: candidate.tokenHash, rootIds: [...candidate.rootIds] as string[] });
+    const expiresAt = candidate.expiresAt ?? now + SESSION_LIFETIME_MS;
+    if (candidate.expiresAt === undefined) needsRewrite = true;
+    sessions.push({ id: candidate.id, tokenHash: candidate.tokenHash, rootIds: [...candidate.rootIds] as string[], expiresAt });
   }
   const syncRecords: PersistedSyncHistory[] = [];
   const histories = new Set<string>();
@@ -92,7 +99,12 @@ function validateSnapshot(value: unknown): ConnectorStateSnapshot {
       ...(record.reason === undefined ? {} : { reason: record.reason === SYNC_HISTORY_PERSISTENCE_WARNING ? SYNC_HISTORY_PERSISTENCE_WARNING : "同步操作未完成。" }),
     })) });
   }
-  return { roots, sessions, syncRecords };
+  const activeSessions = sessions.filter((session) => session.expiresAt! > now);
+  if (activeSessions.length !== sessions.length) needsRewrite = true;
+  const activeSessionIds = new Set(activeSessions.map(({ id }) => id));
+  const activeSyncRecords = syncRecords.filter(({ sessionId }) => activeSessionIds.has(sessionId));
+  if (activeSyncRecords.length !== syncRecords.length) needsRewrite = true;
+  return { snapshot: { roots, sessions: activeSessions, syncRecords: activeSyncRecords }, needsRewrite };
 }
 
 /** Versioned, atomic Connector-local state; never stores rule bodies or session tokens. */
@@ -101,7 +113,7 @@ export class ConnectorStateStore {
   private state: ConnectorStateSnapshot | undefined;
   private writeTail: Promise<void> = Promise.resolve();
 
-  constructor(readonly directory: string) { this.filePath = path.join(path.resolve(directory), "connector-state.json"); }
+  constructor(readonly directory: string, private readonly now: () => number = Date.now) { this.filePath = path.join(path.resolve(directory), "connector-state.json"); }
 
   async load(): Promise<ConnectorStateSnapshot> {
     if (this.state) return structuredClone(this.state);
@@ -116,19 +128,21 @@ export class ConnectorStateStore {
     }
     let parsed: unknown;
     try { parsed = JSON.parse(raw); } catch { throw new Error("Connector state is corrupt JSON; refusing to reset authorization."); }
-    this.state = validateSnapshot(parsed);
+    const validated = validateSnapshot(parsed, this.now());
+    this.state = validated.snapshot;
+    if (validated.needsRewrite) await this.writeSnapshot(this.state);
     return structuredClone(this.state);
   }
 
   async save(snapshot: ConnectorStateSnapshot): Promise<void> {
-    const next = validateSnapshot({ version: STATE_VERSION, ...structuredClone(snapshot) });
+    const { snapshot: next } = validateSnapshot({ version: STATE_VERSION, ...structuredClone(snapshot) }, this.now());
     await this.exclusive(() => this.writeSnapshot(next));
   }
 
   async update(transform: (current: ConnectorStateSnapshot) => ConnectorStateSnapshot): Promise<void> {
     await this.exclusive(async () => {
       const current = this.state ?? await this.readSnapshot();
-      const next = validateSnapshot({ version: STATE_VERSION, ...structuredClone(transform(structuredClone(current))) });
+      const { snapshot: next } = validateSnapshot({ version: STATE_VERSION, ...structuredClone(transform(structuredClone(current))) }, this.now());
       await this.writeSnapshot(next);
     });
   }
@@ -153,7 +167,8 @@ export class ConnectorStateStore {
     }
     let parsed: unknown;
     try { parsed = JSON.parse(raw); } catch { throw new Error("Connector state is corrupt JSON; refusing to reset authorization."); }
-    return validateSnapshot(parsed);
+    const validated = validateSnapshot(parsed, this.now());
+    return validated.snapshot;
   }
 
   private async writeSnapshot(next: ConnectorStateSnapshot): Promise<void> {

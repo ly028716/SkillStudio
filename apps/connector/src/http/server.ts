@@ -17,7 +17,7 @@ import { RuleRepository, RuleRepositoryError } from "../rules/repository.js";
 import { RuleSyncService, RuleSyncServiceError } from "../sync/service.js";
 import { inspectRootSuggestions, resolveRootSuggestionPaths, type RootSuggestionCandidate } from "../rules/root-suggestions.js";
 import type { RuleRootDiscoveryProfile } from "../rules/formats.js";
-import { ConnectorStateStore } from "../state/store.js";
+import { ConnectorStateStore, type ConnectorStateSnapshot } from "../state/store.js";
 
 const LOOPBACK_ADDRESS = "127.0.0.1";
 const JSON_HEADERS = {
@@ -209,7 +209,8 @@ const SUGGESTION_PROFILES: Record<RootSuggestionCandidate["id"], RuleRootDiscove
 async function addBootstrapRoots(
   rules: RuleRepository, paths: string[], suggestionIds: string[], suggestions: RootSuggestionCandidate[],
   afterCandidateInspection?: ConnectorServerOptions["afterCandidateInspectionForTests"],
-): Promise<{ scans: Awaited<ReturnType<RuleRepository["addRoot"]>>[]; rootIds: string[]; addedRootIds: string[]; reboundRootIds: string[] }> {
+  temporarilyUnavailableGrants: ConnectorStateSnapshot["roots"] = [],
+): Promise<{ scans: Awaited<ReturnType<RuleRepository["addRoot"]>>[]; rootIds: string[]; addedRootIds: string[]; reboundRootIds: string[]; reactivatedGrantIds: string[] }> {
   if (new Set(suggestionIds).size !== suggestionIds.length) throw new Error("duplicate suggestion selection");
   const selected: RootSuggestionCandidate[] = [];
   for (const id of suggestionIds) {
@@ -223,6 +224,7 @@ async function addBootstrapRoots(
   ];
   const addedRootIds: string[] = [];
   const reboundRootIds: string[] = [];
+  const reactivatedGrantIds: string[] = [];
   try {
     const scans = [];
     const seen = new Set<string>();
@@ -240,13 +242,28 @@ async function addBootstrapRoots(
       // Preserve the path the user actually selected when checking whether to
       // reattach an existing grant. `canonical` remains only the dedup key.
       const selectedPath = entry.path;
-      const rebound = await rules.reattachRoot(selectedPath);
+      let rebound = await rules.reattachRoot(selectedPath);
+      if (rebound === null) {
+        const selectedKey = path.resolve(selectedPath);
+        const dormantGrant = temporarilyUnavailableGrants.find((grant) => {
+          const grantKey = path.resolve(grant.path);
+          return process.platform === "win32" ? grantKey.toLowerCase() === selectedKey.toLowerCase() : grantKey === selectedKey;
+        });
+        if (dormantGrant !== undefined) {
+          rebound = await rules.reattachGrant(dormantGrant, selectedPath);
+          if (rebound !== null) reactivatedGrantIds.push(dormantGrant.id);
+        }
+      }
       const scan = rebound ?? await rules.addRoot(selectedPath, entry.profile);
-      (rebound === null ? addedRootIds : reboundRootIds).push(scan.root.id);
+      if (rebound === null) addedRootIds.push(scan.root.id);
+      else {
+        reboundRootIds.push(scan.root.id);
+        if (reactivatedGrantIds.includes(scan.root.id)) addedRootIds.push(scan.root.id);
+      }
       scans.push(scan);
       seen.add(process.platform === "win32" ? scan.root.path.toLowerCase() : scan.root.path);
     }
-    return { scans, rootIds: [...new Set([...addedRootIds, ...reboundRootIds])], addedRootIds, reboundRootIds };
+    return { scans, rootIds: [...new Set([...addedRootIds, ...reboundRootIds])], addedRootIds, reboundRootIds, reactivatedGrantIds };
   } catch (error) {
     await rollbackRoots(rules, addedRootIds);
     throw error;
@@ -263,10 +280,18 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
   const suggestions = resolveRootSuggestionPaths(options.homeDirectory ?? homedir(), options.claudeConfigDirectory ?? process.env.CLAUDE_CONFIG_DIR);
   const sync = options.sync ?? new RuleSyncService(rules);
   const stateStore = options.stateStore;
+  let temporarilyUnavailableGrants: ConnectorStateSnapshot["roots"] = [];
+  const exportRootGrants = () => {
+    const active = rules.exportRootGrants();
+    const activeIds = new Set(active.map(({ id }) => id));
+    return [...active, ...temporarilyUnavailableGrants.filter(({ id }) => !activeIds.has(id))];
+  };
   if (stateStore) {
-    sessions.setPersistence((persistedSessions) => stateStore.update((current) => ({
-      ...current, roots: rules.exportRootGrants(), sessions: persistedSessions,
-    })));
+    sessions.setPersistence((persistedSessions) => stateStore.update((current) => {
+      const sessionIds = new Set(persistedSessions.map(({ id: sessionId }) => sessionId));
+      return { ...current, roots: exportRootGrants(), sessions: persistedSessions,
+        syncRecords: current.syncRecords.filter(({ sessionId }) => sessionIds.has(sessionId)) };
+    }));
     sync.setPersistence((syncRecords) => stateStore.update((current) => ({ ...current, syncRecords })));
   }
   const isRuleSessionAuthorized = options.isRuleSessionAuthorized ?? ((request) => sessions.isAuthorized(request));
@@ -298,7 +323,8 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
           sessions.abortBootstrap(reservation);
           return;
         }
-        registration = await addBootstrapRoots(rules, body.roots, body.suggestionIds ?? [], suggestions, options.afterCandidateInspectionForTests);
+        registration = await addBootstrapRoots(rules, body.roots, body.suggestionIds ?? [], suggestions,
+          options.afterCandidateInspectionForTests, temporarilyUnavailableGrants);
         persistenceAttempted = true;
         sessionToken = await sessions.commitBootstrap(reservation, registration.rootIds, registration.reboundRootIds);
         if (sessionToken === null) {
@@ -316,7 +342,7 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
             const activeSessionIds = new Set(currentSessions.map(({ id: sessionId }) => sessionId));
             const currentHistory = sync.exportPersistedHistory().filter(({ sessionId }) => activeSessionIds.has(sessionId));
             // Also repair the on-disk image when rename committed before a later fsync error.
-            const reconciled = { roots: rules.exportRootGrants(), sessions: currentSessions, syncRecords: currentHistory };
+            const reconciled = { roots: exportRootGrants(), sessions: currentSessions, syncRecords: currentHistory };
             for (let attempt = 0; attempt < 2; attempt += 1) {
               try { await stateStore.save(reconciled); break; }
               catch { /* A second atomic replace repairs a transient post-rename fsync failure. */ }
@@ -327,6 +353,8 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
           writeJson(response, 503, { code: "STATE_UNAVAILABLE", message: "授权状态暂时无法持久保存，请重试。", requestId: id });
           return;
         }
+        const reactivatedIds = new Set(registration.reactivatedGrantIds);
+        temporarilyUnavailableGrants = temporarilyUnavailableGrants.filter(({ id: rootId }) => !reactivatedIds.has(rootId));
         writeJson(response, 400, error instanceof RuleRepositoryError && error.code === "INVALID_REQUEST"
           && error.message === "该目录与已登记的根目录重复或重叠。"
           ? { code: "INVALID_REQUEST", message: "授权目录重复或相互包含，请选择父目录或子目录中的一个", requestId: id }
@@ -499,7 +527,11 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
         writeJson(response, 400, invalidRuleQuery(id));
         return;
       }
-      writeJson(response, 200, createEnvelope(id, rules.listRules(query)));
+      const authorizedRootIds = rules.listRoots()
+        .filter(({ id: rootId }) => isRuleRootAuthorized(request, rootId))
+        .map(({ id: rootId }) => rootId);
+      const visibleRules = authorizedRootIds.flatMap((rootId) => rules.listRules({ ...query, rootId }));
+      writeJson(response, 200, createEnvelope(id, visibleRules));
       return;
     }
 
@@ -508,7 +540,8 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
       const sessionId = sessions.getSessionId(request);
       if (sessionId === null) { writeJson(response, 401, unauthorized(id)); return; }
       if ([...url.searchParams].length > 0) { writeSyncError(response, id, new RuleSyncServiceError("INVALID_REQUEST", "")); return; }
-      writeJson(response, 200, createEnvelope(id, sync.listRecords(sessionId).map((record) =>
+      const activeRootIds = new Set(rules.listRoots().filter(({ id: rootId }) => isRuleRootAuthorized(request, rootId)).map(({ id: rootId }) => rootId));
+      writeJson(response, 200, createEnvelope(id, sync.listRecords(sessionId, activeRootIds).map((record) =>
         record.errorCode === undefined ? record : {
           ...record, reason: SYNC_ERROR_MESSAGES[record.errorCode] ?? SYNC_ERROR_MESSAGES.FAILED,
         })));
@@ -527,6 +560,11 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
           decodedRuleId = decodeURIComponent(ruleId);
         } catch {
           writeJson(response, 400, invalidRuleQuery(id));
+          return;
+        }
+        const summary = rules.listRules().find((rule) => rule.id === decodedRuleId);
+        if (summary === undefined || !isRuleRootAuthorized(request, summary.rootId)) {
+          writeJson(response, 404, notFound(id));
           return;
         }
         writeJson(response, 200, createEnvelope(id, await rules.getRule(decodedRuleId)));
@@ -551,20 +589,23 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
     listen: () => listen(server, options.port, options.host ?? LOOPBACK_ADDRESS),
     close: () => close(server),
     async restore() {
-      if (!stateStore) return;
+      if (!stateStore) { sessions.activateBootstrapWindow(); return; }
       const snapshot = await stateStore.load();
-      const validRootIds = await rules.restoreRoots(snapshot.roots);
-      sessions.restore(snapshot.sessions, validRootIds);
+      const referencedRootIds = new Set(snapshot.sessions.flatMap(({ rootIds }) => rootIds));
+      const orphanRootIds = new Set(snapshot.roots.filter(({ id: rootId }) => !referencedRootIds.has(rootId)).map(({ id: rootId }) => rootId));
+      const rootGrants = snapshot.roots.filter(({ id: rootId }) => !orphanRootIds.has(rootId));
+      const rootReport = await rules.restoreRootsDetailed(rootGrants);
+      const revokedRootIds = new Set([...orphanRootIds, ...rootReport.revokedRootIds]);
+      temporarilyUnavailableGrants = rootReport.temporarilyUnavailable;
+      const retainedRootIds = new Set(rootGrants.filter(({ id: rootId }) => !revokedRootIds.has(rootId)).map(({ id: rootId }) => rootId));
+      sessions.restore(snapshot.sessions, rootReport.verifiedRootIds, retainedRootIds);
       const validSessions = sessions.exportPersistedSessions();
       const validSessionIds = new Set(validSessions.map(({ id: sessionId }) => sessionId));
-      const rootIdsBySession = new Map(validSessions.map(({ id, rootIds }) => [id, new Set(rootIds)]));
-      const safeHistory = snapshot.syncRecords.map(({ sessionId, records }) => {
-        const authorizedRootIds = rootIdsBySession.get(sessionId) ?? new Set<string>();
-        return { sessionId, records: records.filter((record) => authorizedRootIds.has(record.source.rootId)
-          && authorizedRootIds.has(record.target.rootId)) };
-      });
+      const safeHistory = snapshot.syncRecords.map(({ sessionId, records }) => ({ sessionId, records: records.filter((record) =>
+        !revokedRootIds.has(record.source.rootId) && !revokedRootIds.has(record.target.rootId)) }));
       sync.restoreHistory(safeHistory, validSessionIds);
-      await stateStore.save({ roots: rules.exportRootGrants(), sessions: validSessions, syncRecords: sync.exportPersistedHistory() });
+      await stateStore.save({ roots: exportRootGrants(), sessions: validSessions, syncRecords: sync.exportPersistedHistory() });
+      sessions.activateBootstrapWindow();
     },
     address: () => {
       const address = server.address();

@@ -10,7 +10,7 @@ import { RuleRepository } from "../apps/connector/src/rules/repository.js";
 function snapshot(): ConnectorStateSnapshot {
   return {
     roots: [{ id: "root-id", path: "C:\\private\\workspace", profile: "project", dev: "1", ino: "2" }],
-    sessions: [{ id: "session-id", tokenHash: "a".repeat(64), rootIds: ["root-id"] }],
+    sessions: [{ id: "session-id", tokenHash: "a".repeat(64), rootIds: ["root-id"], expiresAt: 2_000_000_000_000 }],
     syncRecords: [{ sessionId: "session-id", records: [] }],
   };
 }
@@ -29,6 +29,27 @@ test("connector state persists only token hashes and creates a restrictive state
   assert.equal(permissions, process.platform === "win32" ? permissions : 0o600);
   assert.equal((await lstat(directory)).mode & 0o777, process.platform === "win32" ? (await lstat(directory)).mode & 0o777 : 0o700);
   assert.deepEqual(await state.load(), snapshot());
+});
+
+test("connector state migrates legacy sessions once and prunes expired sessions with their history", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "skillstudio-state-expiry-"));
+  t.after(async () => rm(directory, { recursive: true, force: true }));
+  let now = 1_800_000_000_000;
+  const state = new ConnectorStateStore(directory, () => now);
+  const legacy = snapshot();
+  delete (legacy.sessions[0] as { expiresAt?: number }).expiresAt;
+  await writeFile(state.filePath, JSON.stringify({ version: 1, ...legacy }));
+
+  const migrated = await state.load();
+  assert.equal(migrated.sessions[0]?.expiresAt, now + 30 * 24 * 60 * 60 * 1000);
+  assert.equal(migrated.syncRecords[0]?.sessionId, "session-id");
+  const onDisk = JSON.parse(await readFile(state.filePath, "utf8")) as { sessions: Array<{ expiresAt: number }> };
+  assert.equal(onDisk.sessions[0]?.expiresAt, now + 30 * 24 * 60 * 60 * 1000);
+
+  now += 30 * 24 * 60 * 60 * 1000;
+  const expired = await new ConnectorStateStore(directory, () => now).load();
+  assert.deepEqual(expired.sessions, []);
+  assert.deepEqual(expired.syncRecords, []);
 });
 
 test("connector state rejects corrupt and unsupported snapshots without resetting them", async (t) => {

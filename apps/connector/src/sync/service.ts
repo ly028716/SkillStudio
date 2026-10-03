@@ -153,9 +153,11 @@ export class RuleSyncService {
     }
   }
 
-  listRecords(sessionId: string): SyncRecord[] {
+  listRecords(sessionId: string, activeRootIds: Set<string> = new Set(this.repository.listRoots().map(({ id }) => id))): SyncRecord[] {
     this.evictExpired();
-    return (this.records.get(sessionId) ?? []).map((record) => ({ ...record, source: { ...record.source }, target: { ...record.target } }));
+    return (this.records.get(sessionId) ?? []).filter((record) => activeRootIds.has(record.source.rootId)
+      && activeRootIds.has(record.target.rootId))
+      .map((record) => ({ ...record, source: { ...record.source }, target: { ...record.target } }));
   }
 
   private discardPreview(id: string, stored: StoredPreview): void {

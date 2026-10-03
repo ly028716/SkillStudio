@@ -94,6 +94,12 @@ function sameFileIdentity(first: { dev: number | bigint; ino: number | bigint },
   return String(first.dev) === String(second.dev) && String(first.ino) === String(second.ino);
 }
 
+export interface RootRestoreReport {
+  verifiedRootIds: Set<string>;
+  temporarilyUnavailable: PersistedRootGrant[];
+  revokedRootIds: string[];
+}
+
 function sameCanonicalPath(first: string, second: string): boolean {
   const left = path.resolve(first);
   const right = path.resolve(second);
@@ -193,28 +199,83 @@ export class RuleRepository {
   }
 
   async restoreRoots(grants: PersistedRootGrant[]): Promise<Set<string>> {
-    const restored = new Set<string>();
+    return (await this.restoreRootsDetailed(grants)).verifiedRootIds;
+  }
+
+  async restoreRootsDetailed(grants: PersistedRootGrant[]): Promise<RootRestoreReport> {
+    const verifiedRootIds = new Set<string>();
+    const temporarilyUnavailable: PersistedRootGrant[] = [];
+    const revokedRootIds: string[] = [];
     for (const grant of grants) {
+      if (!path.isAbsolute(grant.path) || !/^\d+$/.test(grant.dev) || !/^\d+$/.test(grant.ino)) {
+        this.roots.delete(grant.id);
+        revokedRootIds.push(grant.id);
+        continue;
+      }
+      let current;
       try {
-        if (!path.isAbsolute(grant.path) || !/^\d+$/.test(grant.dev) || !/^\d+$/.test(grant.ino)) continue;
-        const current = await lstat(grant.path, { bigint: true });
-        if (!current.isDirectory() || current.isSymbolicLink() || await realpath(grant.path) !== grant.path
-          || !sameFileIdentity(current, { dev: BigInt(grant.dev), ino: BigInt(grant.ino) })) continue;
-        if (this.roots.has(grant.id)) continue;
-        const root: RuleRoot = { schemaVersion: CONTRACT_SCHEMA_VERSION, id: grant.id, path: grant.path };
-        const state: RootState = { root, discoveryProfile: grant.profile, dev: BigInt(grant.dev), ino: BigInt(grant.ino), rules: new Map() };
-        this.roots.set(root.id, state);
+        current = await lstat(grant.path, { bigint: true });
+      } catch (error) {
+        this.roots.delete(grant.id);
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "EACCES" || code === "EPERM" || code === "EIO") {
+          temporarilyUnavailable.push(grant);
+        } else {
+          revokedRootIds.push(grant.id);
+        }
+        continue;
+      }
+      if (!current.isDirectory() || current.isSymbolicLink()) {
+        this.roots.delete(grant.id);
+        revokedRootIds.push(grant.id);
+        continue;
+      }
+      let canonicalPath: string;
+      try {
+        canonicalPath = await realpath(grant.path);
+      } catch (error) {
+        this.roots.delete(grant.id);
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "EACCES" || code === "EPERM" || code === "EIO") temporarilyUnavailable.push(grant);
+        else revokedRootIds.push(grant.id);
+        continue;
+      }
+      if (!sameCanonicalPath(canonicalPath, grant.path)
+        || !sameFileIdentity(current, { dev: BigInt(grant.dev), ino: BigInt(grant.ino) })) {
+        this.roots.delete(grant.id);
+        revokedRootIds.push(grant.id);
+        continue;
+      }
+      if (this.roots.has(grant.id)) {
+        try {
+          const scan = await this.scan(grant.id);
+          if (scan.issues.some(({ code, relativePath }) => code === "UNREADABLE_DIRECTORY" && relativePath === ".")) {
+            this.roots.delete(grant.id);
+            temporarilyUnavailable.push(grant);
+          } else verifiedRootIds.add(grant.id);
+        } catch {
+          this.roots.delete(grant.id);
+          temporarilyUnavailable.push(grant);
+        }
+        continue;
+      }
+      const root: RuleRoot = { schemaVersion: CONTRACT_SCHEMA_VERSION, id: grant.id, path: grant.path };
+      const state: RootState = { root, discoveryProfile: grant.profile, dev: BigInt(grant.dev), ino: BigInt(grant.ino), rules: new Map() };
+      this.roots.set(root.id, state);
+      try {
         const scan = await this.scan(root.id);
         if (scan.issues.some(({ code, relativePath }) => code === "UNREADABLE_DIRECTORY" && relativePath === ".")) {
           this.roots.delete(root.id);
+          temporarilyUnavailable.push(grant);
           continue;
         }
-        restored.add(root.id);
+        verifiedRootIds.add(root.id);
       } catch {
-        this.roots.delete(grant.id);
+        this.roots.delete(root.id);
+        temporarilyUnavailable.push(grant);
       }
     }
-    return restored;
+    return { verifiedRootIds, temporarilyUnavailable, revokedRootIds };
   }
 
   /** Re-scan an explicitly selected, previously restored root without changing its ID/profile.
@@ -267,6 +328,44 @@ export class RuleRepository {
     } catch (error) {
       if (error instanceof RuleRepositoryError) throw error;
       throw new RuleRepositoryError("ROOT_UNAVAILABLE", "所选目录与已授权目录不匹配或无法读取。");
+    }
+  }
+
+  /** Reactivate a temporarily unavailable grant only when the selected path and filesystem identity still match. */
+  async reattachGrant(grant: PersistedRootGrant, inputPath: string): Promise<RuleScanResult | null> {
+    if (typeof inputPath !== "string" || !path.isAbsolute(inputPath.trim()) || !sameCanonicalPath(inputPath.trim(), grant.path)) return null;
+    let initial;
+    let canonicalPath: string;
+    try {
+      initial = await lstat(inputPath.trim(), { bigint: true });
+      if (!initial.isDirectory() || initial.isSymbolicLink()) return null;
+      canonicalPath = await realpath(inputPath.trim());
+    } catch {
+      return null;
+    }
+    if (!sameCanonicalPath(canonicalPath, grant.path)
+      || !sameFileIdentity(initial, { dev: BigInt(grant.dev), ino: BigInt(grant.ino) })) return null;
+    const current = await lstat(canonicalPath, { bigint: true });
+    if (!current.isDirectory() || current.isSymbolicLink() || !sameFileIdentity(current, initial)) return null;
+    const existing = this.roots.get(grant.id);
+    if (existing !== undefined) return this.reattachRoot(inputPath);
+    for (const { root } of this.roots.values()) {
+      if (isWithinRoot(root.path, canonicalPath) || isWithinRoot(canonicalPath, root.path)) {
+        throw new RuleRepositoryError("INVALID_REQUEST", "该目录与已登记的根目录重复或重叠。");
+      }
+    }
+    const root: RuleRoot = { schemaVersion: CONTRACT_SCHEMA_VERSION, id: grant.id, path: grant.path };
+    this.roots.set(root.id, { root, discoveryProfile: grant.profile, dev: BigInt(grant.dev), ino: BigInt(grant.ino), rules: new Map() });
+    try {
+      const scan = await this.scan(root.id);
+      if (scan.issues.some(({ code, relativePath }) => code === "UNREADABLE_DIRECTORY" && relativePath === ".")) {
+        throw new RuleRepositoryError("ROOT_UNAVAILABLE", "目录不存在或无法读取。");
+      }
+      return scan;
+    } catch (error) {
+      this.roots.delete(root.id);
+      if (error instanceof RuleRepositoryError) throw error;
+      throw new RuleRepositoryError("ROOT_UNAVAILABLE", "目录不存在或无法读取。");
     }
   }
 

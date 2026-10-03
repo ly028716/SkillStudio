@@ -1,10 +1,9 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
-import { performance } from "node:perf_hooks";
-import type { PersistedSession } from "../state/store.js";
+import { SESSION_LIFETIME_MS, type PersistedSession } from "../state/store.js";
 
 export const SESSION_COOKIE_NAME = "skillstudio_session";
-export const SESSION_COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 30;
+export const SESSION_COOKIE_MAX_AGE_SECONDS = SESSION_LIFETIME_MS / 1000;
 
 function sessionHash(token: string): string { return createHash("sha256").update(token).digest("hex"); }
 
@@ -44,45 +43,59 @@ function matches(left: string, right: string): boolean {
 
 /** Local sessions; only a one-way digest is written to durable state. */
 export class RuleSessionStore {
-  private readonly sessions = new Map<string, { id: string; rootIds: Set<string> }>();
+  private readonly sessions = new Map<string, { id: string; rootIds: Set<string>; persistedRootIds: Set<string>; expiresAt: number }>();
   private bootstrapState: "ready" | "reserved" | "used" = "ready";
   private reservation: symbol | undefined;
-  private readonly issuedAt: number;
+  private issuedAt: number;
+  private bootstrapWindowActivated = false;
   private readonly now: () => number;
+  private readonly epochNow: () => number;
   private persistSessions?: (sessions: PersistedSession[]) => Promise<void>;
 
-  constructor(private readonly bootstrapToken: string | undefined, options: { now?: () => number } = {}) {
-    this.now = options.now ?? (() => performance.now());
+  constructor(private readonly bootstrapToken: string | undefined, options: { now?: () => number; epochNow?: () => number } = {}) {
+    this.now = options.now ?? Date.now;
+    this.epochNow = options.epochNow ?? Date.now;
+    this.issuedAt = this.now();
+  }
+
+  activateBootstrapWindow(): void {
+    if (this.bootstrapWindowActivated) return;
+    this.bootstrapWindowActivated = true;
     this.issuedAt = this.now();
   }
 
   setPersistence(callback: (sessions: PersistedSession[]) => Promise<void>): void { this.persistSessions = callback; }
 
-  restore(sessions: PersistedSession[], validRootIds: Set<string>): void {
+  restore(sessions: PersistedSession[], validRootIds: Set<string>, retainedRootIds: Set<string> = validRootIds): void {
     this.sessions.clear();
     for (const session of sessions) {
-      const rootIds = session.rootIds.filter((id) => validRootIds.has(id));
-      if (rootIds.length) this.sessions.set(session.tokenHash, { id: session.id, rootIds: new Set(rootIds) });
+      if (session.expiresAt === undefined || session.expiresAt <= this.epochNow()) continue;
+      const persistedRootIds = session.rootIds.filter((id) => retainedRootIds.has(id));
+      if (persistedRootIds.length) {
+        const rootIds = persistedRootIds.filter((id) => validRootIds.has(id));
+        this.sessions.set(session.tokenHash, { id: session.id, rootIds: new Set(rootIds), persistedRootIds: new Set(persistedRootIds), expiresAt: session.expiresAt });
+      }
     }
   }
 
   exportPersistedSessions(): PersistedSession[] {
-    return [...this.sessions.entries()].map(([tokenHash, session]) => ({ id: session.id, tokenHash, rootIds: [...session.rootIds] }));
+    this.discardExpiredSessions();
+    return [...this.sessions.entries()].map(([tokenHash, session]) => ({ id: session.id, tokenHash, rootIds: [...session.persistedRootIds], expiresAt: session.expiresAt }));
   }
 
   isAuthorized(request: IncomingMessage): boolean {
     const token = sessionCredential(request);
-    return token !== null && this.sessions.has(sessionHash(token));
+    return token !== null && this.lookup(token) !== undefined;
   }
 
   isAuthorizedForRoot(request: IncomingMessage, rootId: string): boolean {
     const token = sessionCredential(request);
-    return token !== null && (this.sessions.get(sessionHash(token))?.rootIds.has(rootId) ?? false);
+    return token !== null && (this.lookup(token)?.rootIds.has(rootId) ?? false);
   }
 
   getSessionId(request: IncomingMessage): string | null {
     const token = sessionCredential(request);
-    return token === null ? null : this.sessions.get(sessionHash(token))?.id ?? null;
+    return token === null ? null : this.lookup(token)?.id ?? null;
   }
 
   canBootstrap(request: IncomingMessage): boolean {
@@ -102,27 +115,30 @@ export class RuleSessionStore {
   async commitBootstrap(reservation: symbol, rootIds: string[] = [], reboundRootIds: string[] = []): Promise<string | null> {
     if (this.bootstrapState !== "reserved" || this.reservation !== reservation) return null;
     if (this.now() - this.issuedAt >= 60_000) return null;
+    this.discardExpiredSessions();
     const rootIdSet = new Set(rootIds);
-    let existingSession: { tokenHash: string; id: string; rootIds: Set<string> } | undefined;
+    let existingSession: { tokenHash: string; id: string; rootIds: Set<string>; persistedRootIds: Set<string>; expiresAt: number } | undefined;
     if (reboundRootIds.length > 0) {
       const rebound = new Set(reboundRootIds);
       if (rebound.size !== reboundRootIds.length || [...rebound].some((id) => !rootIdSet.has(id))) return null;
-      const owners = [...this.sessions.entries()].filter(([, session]) => [...rebound].some((id) => session.rootIds.has(id)));
-      if (owners.length !== 1) return null;
-      const [tokenHash, session] = owners[0]!;
-      // Rebind only a complete prior grant. This keeps the retained sync history
-      // from disclosing root paths that the new session did not explicitly select.
-      if ([...rebound].some((id) => !session.rootIds.has(id))
-        || [...session.rootIds].some((id) => !rootIdSet.has(id))) return null;
-      existingSession = { tokenHash, ...session };
+      const owners = [...this.sessions.entries()].filter(([, session]) => [...rebound].some((id) => session.persistedRootIds.has(id)));
+      if (owners.length > 1) return null;
+      if (owners.length === 1) {
+        const [tokenHash, session] = owners[0]!;
+        // Rebind only a complete prior grant. This keeps the retained sync history
+        // from disclosing root paths that the new session did not explicitly select.
+        if ([...rebound].some((id) => !session.persistedRootIds.has(id))
+          || [...session.persistedRootIds].some((id) => !rootIdSet.has(id))) return null;
+        existingSession = { tokenHash, ...session };
+      }
     }
     this.bootstrapState = "used";
     this.reservation = undefined;
     const token = randomBytes(32).toString("base64url");
     const tokenHash = sessionHash(token);
-    const previousSessions = new Map([...this.sessions].map(([key, value]) => [key, { id: value.id, rootIds: new Set(value.rootIds) }]));
+    const previousSessions = new Map([...this.sessions].map(([key, value]) => [key, { id: value.id, rootIds: new Set(value.rootIds), persistedRootIds: new Set(value.persistedRootIds), expiresAt: value.expiresAt }]));
     if (existingSession !== undefined) this.sessions.delete(existingSession.tokenHash);
-    this.sessions.set(tokenHash, { id: existingSession?.id ?? randomUUID(), rootIds: rootIdSet });
+    this.sessions.set(tokenHash, { id: existingSession?.id ?? randomUUID(), rootIds: rootIdSet, persistedRootIds: rootIdSet, expiresAt: this.epochNow() + SESSION_LIFETIME_MS });
     try { await this.persistSessions?.(this.exportPersistedSessions()); }
     catch (error) {
       this.sessions.clear();
@@ -137,5 +153,18 @@ export class RuleSessionStore {
     if (this.bootstrapState !== "reserved" || this.reservation !== reservation) return;
     this.bootstrapState = "ready";
     this.reservation = undefined;
+  }
+
+  private lookup(token: string): { id: string; rootIds: Set<string>; persistedRootIds: Set<string>; expiresAt: number } | undefined {
+    const hash = sessionHash(token);
+    const session = this.sessions.get(hash);
+    if (session === undefined) return undefined;
+    if (session.expiresAt <= this.epochNow()) { this.sessions.delete(hash); return undefined; }
+    return session;
+  }
+
+  private discardExpiredSessions(): void {
+    const now = this.epochNow();
+    for (const [hash, session] of this.sessions) if (session.expiresAt <= now) this.sessions.delete(hash);
   }
 }

@@ -29,6 +29,7 @@ async function withConnector(
     port: 0,
     requestId: () => "request-123",
     discoverHarnesses: async () => reports,
+    isRuleRootAuthorized: options.isRuleRootAuthorized ?? (() => true),
     ...options,
   });
   const port = await connector.listen();
@@ -318,6 +319,7 @@ test("does not roll back a root registered by an interleaved successful bootstra
     port: 0,
     rules: new InterleavedRepository(),
     sessions: sessions as never,
+    isRuleRootAuthorized: () => true,
   });
   const port = await connector.listen();
   const baseUrl = `http://127.0.0.1:${port}`;
@@ -649,6 +651,67 @@ test("restores authorized browser sessions and roots across connector restarts w
       } finally { await restarted.close(); }
     } finally { await rm(dataDirectory, { recursive: true, force: true }); }
   });
+});
+
+test("keeps restored rule roots isolated when a different session pairs after restart", async () => {
+  const firstRoot = await mkdtemp(path.join(tmpdir(), "skillstudio-isolation-first-"));
+  const secondRoot = await mkdtemp(path.join(tmpdir(), "skillstudio-isolation-second-"));
+  const dataDirectory = await mkdtemp(path.join(tmpdir(), "skillstudio-http-isolation-state-"));
+  await writeFile(path.join(firstRoot, "AGENTS.md"), "FIRST ROOT SECRET", "utf8");
+  await writeFile(path.join(secondRoot, "AGENTS.md"), "SECOND ROOT SECRET", "utf8");
+  try {
+    const firstRules = new RuleRepository();
+    const first = createConnectorServer({ port: 0, bootstrapToken: "bootstrap-123", stateStore: new ConnectorStateStore(dataDirectory), rules: firstRules });
+    await first.restore();
+    const firstPort = await first.listen();
+    const firstUrl = `http://127.0.0.1:${firstPort}`;
+    const pairA = await fetch(`${firstUrl}/api/bootstrap`, {
+      method: "POST", headers: { Authorization: "Bearer bootstrap-123", "Content-Type": "application/json" },
+      body: JSON.stringify({ roots: [firstRoot] }),
+    });
+    assert.equal(pairA.status, 201);
+    const cookieA = pairA.headers.get("set-cookie")!.split(";")[0]!;
+    const ruleA = (await fetch(`${firstUrl}/api/rules`, { headers: { Cookie: cookieA } }).then((r) => r.json()) as { data: RuleSummary[] }).data[0]!;
+    await first.close();
+
+    const secondRules = new RuleRepository();
+    const second = createConnectorServer({ port: 0, bootstrapToken: "bootstrap-123", stateStore: new ConnectorStateStore(dataDirectory), rules: secondRules });
+    await second.restore();
+    const secondPort = await second.listen();
+    const secondUrl = `http://127.0.0.1:${secondPort}`;
+    try {
+      const pairB = await fetch(`${secondUrl}/api/bootstrap`, {
+        method: "POST", headers: { Authorization: "Bearer bootstrap-123", "Content-Type": "application/json" },
+        body: JSON.stringify({ roots: [secondRoot] }),
+      });
+      assert.equal(pairB.status, 201);
+      const cookieB = pairB.headers.get("set-cookie")!.split(";")[0]!;
+      const ruleB = (await fetch(`${secondUrl}/api/rules`, { headers: { Cookie: cookieB } }).then((r) => r.json()) as { data: RuleSummary[] }).data[0]!;
+
+      let detailReads = 0;
+      const getRule = secondRules.getRule.bind(secondRules);
+      secondRules.getRule = async (id) => { detailReads += 1; return getRule(id); };
+
+      const listB = await fetch(`${secondUrl}/api/rules`, { headers: { Cookie: cookieB } });
+      assert.equal(listB.status, 200);
+      assert.deepEqual((await listB.json() as { data: RuleSummary[] }).data.map(({ id }) => id), [ruleB.id]);
+      const foreignDetail = await fetch(`${secondUrl}/api/rules/${ruleA.id}`, { headers: { Cookie: cookieB } });
+      assert.equal(foreignDetail.status, 404);
+      assert.equal(await foreignDetail.text().then((body) => body.includes("FIRST ROOT SECRET")), false);
+      assert.equal(detailReads, 0, "foreign rule must be rejected before getRule reads file content");
+
+      const listA = await fetch(`${secondUrl}/api/rules`, { headers: { Cookie: cookieA } });
+      assert.equal(listA.status, 200);
+      assert.deepEqual((await listA.json() as { data: RuleSummary[] }).data.map(({ id }) => id), [ruleA.id]);
+      const ownDetail = await fetch(`${secondUrl}/api/rules/${ruleA.id}`, { headers: { Cookie: cookieA } });
+      assert.equal(ownDetail.status, 200);
+      assert.equal((await ownDetail.text()).includes("FIRST ROOT SECRET"), true);
+    } finally { await second.close(); }
+  } finally {
+    await rm(firstRoot, { recursive: true, force: true });
+    await rm(secondRoot, { recursive: true, force: true });
+    await rm(dataDirectory, { recursive: true, force: true });
+  }
 });
 
 test("re-pairs a selected restored root after restart, rotates its cookie and keeps sync history", async () => {

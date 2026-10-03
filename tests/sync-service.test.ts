@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { RuleSessionStore } from "../apps/connector/src/auth/sessions.js";
+import { RuleSessionStore, SESSION_COOKIE_MAX_AGE_SECONDS } from "../apps/connector/src/auth/sessions.js";
 import { RuleRepository, type RuleRepositoryOptions } from "../apps/connector/src/rules/repository.js";
 import { RuleSyncService, RuleSyncServiceError } from "../apps/connector/src/sync/service.js";
 import { ConnectorStateStore } from "../apps/connector/src/state/store.js";
@@ -233,4 +233,23 @@ test("session ID resolves only a valid Bearer session and is unrelated to bootst
   assert.notEqual(sessionId, "bootstrap-secret");
   assert.equal(store.getSessionId(request(bearer)), sessionId);
   assert.equal(store.getSessionId(request("wrong")), null);
+});
+
+test("session credentials expire at the same epoch deadline as their persistent cookie grant", async () => {
+  let now = 1_800_000_000_000;
+  const store = new RuleSessionStore("bootstrap-secret", { now: () => now, epochNow: () => now });
+  const request = (token?: string) => ({ headers: token ? { authorization: `Bearer ${token}` } : {} }) as IncomingMessage;
+  let persisted: Array<{ expiresAt?: number }> = [];
+  store.setPersistence(async (sessions) => { persisted = sessions; });
+  const reservation = store.reserveBootstrap(request("bootstrap-secret"));
+  assert.ok(reservation);
+  const token = await store.commitBootstrap(reservation, ["root-a"]);
+  assert.ok(token);
+  assert.equal(persisted[0]?.expiresAt, now + SESSION_COOKIE_MAX_AGE_SECONDS * 1000);
+  assert.equal(store.isAuthorized(request(token)), true);
+
+  now += SESSION_COOKIE_MAX_AGE_SECONDS * 1000;
+  assert.equal(store.isAuthorized(request(token)), false);
+  assert.equal(store.getSessionId(request(token)), null);
+  assert.deepEqual(store.exportPersistedSessions(), []);
 });
