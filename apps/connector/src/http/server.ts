@@ -209,7 +209,7 @@ const SUGGESTION_PROFILES: Record<RootSuggestionCandidate["id"], RuleRootDiscove
 async function addBootstrapRoots(
   rules: RuleRepository, paths: string[], suggestionIds: string[], suggestions: RootSuggestionCandidate[],
   afterCandidateInspection?: ConnectorServerOptions["afterCandidateInspectionForTests"],
-): Promise<{ scans: Awaited<ReturnType<RuleRepository["addRoot"]>>[]; rootIds: string[] }> {
+): Promise<{ scans: Awaited<ReturnType<RuleRepository["addRoot"]>>[]; rootIds: string[]; addedRootIds: string[]; reboundRootIds: string[] }> {
   if (new Set(suggestionIds).size !== suggestionIds.length) throw new Error("duplicate suggestion selection");
   const selected: RootSuggestionCandidate[] = [];
   for (const id of suggestionIds) {
@@ -222,6 +222,7 @@ async function addBootstrapRoots(
     ...paths.map((rootPath) => ({ path: rootPath.trim(), profile: "project" as const, candidate: undefined })),
   ];
   const addedRootIds: string[] = [];
+  const reboundRootIds: string[] = [];
   try {
     const scans = [];
     const seen = new Set<string>();
@@ -236,12 +237,16 @@ async function addBootstrapRoots(
       if (seen.has(key)) continue;
       // Keep the selected pathname available to the repository's leaf/identity
       // validation; passing only realpath would conceal a replacement link.
-      const scan = await rules.addRoot(entry.candidate === undefined ? canonical : entry.path, entry.profile);
-      addedRootIds.push(scan.root.id);
+      // Preserve the path the user actually selected when checking whether to
+      // reattach an existing grant. `canonical` remains only the dedup key.
+      const selectedPath = entry.path;
+      const rebound = await rules.reattachRoot(selectedPath);
+      const scan = rebound ?? await rules.addRoot(selectedPath, entry.profile);
+      (rebound === null ? addedRootIds : reboundRootIds).push(scan.root.id);
       scans.push(scan);
       seen.add(process.platform === "win32" ? scan.root.path.toLowerCase() : scan.root.path);
     }
-    return { scans, rootIds: addedRootIds };
+    return { scans, rootIds: [...new Set([...addedRootIds, ...reboundRootIds])], addedRootIds, reboundRootIds };
   } catch (error) {
     await rollbackRoots(rules, addedRootIds);
     throw error;
@@ -295,9 +300,9 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
         }
         registration = await addBootstrapRoots(rules, body.roots, body.suggestionIds ?? [], suggestions, options.afterCandidateInspectionForTests);
         persistenceAttempted = true;
-        sessionToken = await sessions.commitBootstrap(reservation, registration.rootIds);
+        sessionToken = await sessions.commitBootstrap(reservation, registration.rootIds, registration.reboundRootIds);
         if (sessionToken === null) {
-          await rollbackRoots(rules, registration.rootIds);
+          await rollbackRoots(rules, registration.addedRootIds);
           sessions.abortBootstrap(reservation);
           writeJson(response, 401, unauthorized(id));
           return;
@@ -305,7 +310,7 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
       } catch (error) {
         sessions.abortBootstrap(reservation);
         if (registration !== undefined) {
-          await rollbackRoots(rules, registration.rootIds);
+          await rollbackRoots(rules, registration.addedRootIds);
           if (stateStore) {
             const currentSessions = sessions.exportPersistedSessions();
             const activeSessionIds = new Set(currentSessions.map(({ id: sessionId }) => sessionId));
@@ -552,7 +557,13 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
       sessions.restore(snapshot.sessions, validRootIds);
       const validSessions = sessions.exportPersistedSessions();
       const validSessionIds = new Set(validSessions.map(({ id: sessionId }) => sessionId));
-      sync.restoreHistory(snapshot.syncRecords, validSessionIds);
+      const rootIdsBySession = new Map(validSessions.map(({ id, rootIds }) => [id, new Set(rootIds)]));
+      const safeHistory = snapshot.syncRecords.map(({ sessionId, records }) => {
+        const authorizedRootIds = rootIdsBySession.get(sessionId) ?? new Set<string>();
+        return { sessionId, records: records.filter((record) => authorizedRootIds.has(record.source.rootId)
+          && authorizedRootIds.has(record.target.rootId)) };
+      });
+      sync.restoreHistory(safeHistory, validSessionIds);
       await stateStore.save({ roots: rules.exportRootGrants(), sessions: validSessions, syncRecords: sync.exportPersistedHistory() });
     },
     address: () => {

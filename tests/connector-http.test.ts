@@ -651,6 +651,153 @@ test("restores authorized browser sessions and roots across connector restarts w
   });
 });
 
+test("re-pairs a selected restored root after restart, rotates its cookie and keeps sync history", async () => {
+  await withRuleRoot(async (root) => {
+    const dataDirectory = await mkdtemp(path.join(tmpdir(), "skillstudio-http-repair-state-"));
+    try {
+      const create = () => createConnectorServer({ port: 0, bootstrapToken: "bootstrap-123", stateStore: new ConnectorStateStore(dataDirectory) });
+      const first = create();
+      await first.restore();
+      const firstPort = await first.listen();
+      const firstUrl = `http://127.0.0.1:${firstPort}`;
+      const initialPair = await fetch(`${firstUrl}/api/bootstrap`, {
+        method: "POST", headers: { Authorization: "Bearer bootstrap-123", "Content-Type": "application/json" },
+        body: JSON.stringify({ roots: [root] }),
+      });
+      assert.equal(initialPair.status, 201);
+      const oldCookie = initialPair.headers.get("set-cookie")!.split(";")[0]!;
+      const originalRoot = (await initialPair.json() as { data: { roots: { id: string }[] } }).data.roots[0]!;
+      const source = (await fetch(`${firstUrl}/api/rules`, { headers: { Cookie: oldCookie } }).then((response) => response.json()) as { data: RuleSummary[] }).data[0]!;
+      const previewResponse = await fetch(`${firstUrl}/api/sync/previews`, {
+        method: "POST", headers: { Cookie: oldCookie, "Content-Type": "application/json" },
+        body: JSON.stringify({ sourceRuleId: source.id, sourceVersion: source.contentVersion,
+          targetRootId: source.rootId, targetDirectory: "repair-history", targetFormat: "agents" }),
+      });
+      const preview = (await previewResponse.json() as { data: SyncPreview }).data;
+      const confirmed = await fetch(`${firstUrl}/api/sync/previews/${preview.previewId}/confirm`, {
+        method: "POST", headers: { Cookie: oldCookie, "Content-Type": "application/json" },
+        body: JSON.stringify({ previewId: preview.previewId }),
+      });
+      assert.equal(confirmed.status, 200);
+      const originalHistory = (await fetch(`${firstUrl}/api/sync/records`, { headers: { Cookie: oldCookie } }).then((response) => response.json()) as { data: SyncRecord[] }).data;
+      assert.equal(originalHistory.length, 1);
+      const oldSessionId = (await new ConnectorStateStore(dataDirectory).load()).sessions[0]!.id;
+      await first.close();
+
+      const restarted = create();
+      await restarted.restore();
+      const restartedPort = await restarted.listen();
+      const restartedUrl = `http://127.0.0.1:${restartedPort}`;
+      try {
+        const rePair = await fetch(`${restartedUrl}/api/bootstrap`, {
+          method: "POST", headers: { Authorization: "Bearer bootstrap-123", "Content-Type": "application/json" },
+          body: JSON.stringify({ roots: [root] }),
+        });
+        assert.equal(rePair.status, 201);
+        const newCookie = rePair.headers.get("set-cookie")!.split(";")[0]!;
+        const rePairedRoot = (await rePair.json() as { data: { roots: { id: string }[] } }).data.roots[0]!;
+        assert.deepEqual(rePairedRoot, originalRoot);
+        assert.notEqual(newCookie, oldCookie);
+        assert.equal((await fetch(`${restartedUrl}/api/session`, { headers: { Cookie: oldCookie } })).status, 401);
+        const newHistoryResponse = await fetch(`${restartedUrl}/api/sync/records`, { headers: { Cookie: newCookie } });
+        assert.equal(newHistoryResponse.status, 200);
+        const newHistory = (await newHistoryResponse.json() as { data: SyncRecord[] }).data;
+        assert.equal(newHistory.length, originalHistory.length);
+        assert.deepEqual(newHistory[0], { ...originalHistory[0], source: { ...originalHistory[0]!.source, title: "" } });
+        const persisted = await new ConnectorStateStore(dataDirectory).load();
+        assert.equal(persisted.sessions.length, 1);
+        assert.equal(persisted.sessions[0]!.id, oldSessionId);
+        assert.equal(persisted.sessions[0]!.rootIds.includes(originalRoot.id), true);
+      } finally { await restarted.close(); }
+    } finally { await rm(dataDirectory, { recursive: true, force: true }); }
+  });
+});
+
+test("rejects a re-pair when a selected restored root has changed filesystem identity", async () => {
+  await withRuleRoot(async (root) => {
+    const dataDirectory = await mkdtemp(path.join(tmpdir(), "skillstudio-http-repair-identity-"));
+    try {
+      const create = () => createConnectorServer({ port: 0, bootstrapToken: "bootstrap-123", stateStore: new ConnectorStateStore(dataDirectory) });
+      const first = create();
+      await first.restore();
+      const firstPort = await first.listen();
+      const initialPair = await fetch(`http://127.0.0.1:${firstPort}/api/bootstrap`, {
+        method: "POST", headers: { Authorization: "Bearer bootstrap-123", "Content-Type": "application/json" },
+        body: JSON.stringify({ roots: [root] }),
+      });
+      assert.equal(initialPair.status, 201);
+      const cookie = initialPair.headers.get("set-cookie")!.split(";")[0]!;
+      await first.close();
+
+      const restarted = create();
+      await restarted.restore();
+      const movedRoot = `${root}-old`;
+      await rename(root, movedRoot);
+      await import("node:fs/promises").then(({ mkdir }) => mkdir(root));
+      const port = await restarted.listen();
+      try {
+        const refused = await fetch(`http://127.0.0.1:${port}/api/bootstrap`, {
+          method: "POST", headers: { Authorization: "Bearer bootstrap-123", "Content-Type": "application/json" },
+          body: JSON.stringify({ roots: [root] }),
+        });
+        assert.equal(refused.status, 400);
+        assert.equal((await fetch(`http://127.0.0.1:${port}/api/session`, { headers: { Cookie: cookie } })).status, 200);
+      } finally {
+        await restarted.close();
+        await rm(movedRoot, { recursive: true, force: true });
+      }
+    } finally { await rm(dataDirectory, { recursive: true, force: true }); }
+  });
+});
+
+test("treats a changed root selected after restart as new authorization without restoring its old history", async () => {
+  await withRuleRoot(async (root) => {
+    const dataDirectory = await mkdtemp(path.join(tmpdir(), "skillstudio-http-repair-replaced-root-"));
+    try {
+      const create = () => createConnectorServer({ port: 0, bootstrapToken: "bootstrap-123", stateStore: new ConnectorStateStore(dataDirectory) });
+      const first = create();
+      await first.restore();
+      const firstPort = await first.listen();
+      const firstUrl = `http://127.0.0.1:${firstPort}`;
+      const initialPair = await fetch(`${firstUrl}/api/bootstrap`, {
+        method: "POST", headers: { Authorization: "Bearer bootstrap-123", "Content-Type": "application/json" },
+        body: JSON.stringify({ roots: [root] }),
+      });
+      const oldCookie = initialPair.headers.get("set-cookie")!.split(";")[0]!;
+      const oldState = await new ConnectorStateStore(dataDirectory).load();
+      const oldRootId = oldState.roots[0]!.id;
+      await first.close();
+
+      const movedRoot = `${root}-old`;
+      await rename(root, movedRoot);
+      await import("node:fs/promises").then(({ mkdir, writeFile }) => mkdir(root).then(() => writeFile(path.join(root, "AGENTS.md"), "# Replacement rules")));
+      const restarted = create();
+      await restarted.restore();
+      const afterRestore = await new ConnectorStateStore(dataDirectory).load();
+      assert.deepEqual(afterRestore.roots, []);
+      assert.deepEqual(afterRestore.sessions, []);
+      assert.deepEqual(afterRestore.syncRecords, []);
+      const port = await restarted.listen();
+      try {
+        const newlyAuthorized = await fetch(`http://127.0.0.1:${port}/api/bootstrap`, {
+          method: "POST", headers: { Authorization: "Bearer bootstrap-123", "Content-Type": "application/json" },
+          body: JSON.stringify({ roots: [root] }),
+        });
+        assert.equal(newlyAuthorized.status, 201);
+        const newCookie = newlyAuthorized.headers.get("set-cookie")!.split(";")[0]!;
+        const newRoot = (await newlyAuthorized.json() as { data: { roots: { id: string }[] } }).data.roots[0]!;
+        assert.notEqual(newRoot.id, oldRootId);
+        assert.equal((await fetch(`http://127.0.0.1:${port}/api/session`, { headers: { Cookie: oldCookie } })).status, 401);
+        const history = await fetch(`http://127.0.0.1:${port}/api/sync/records`, { headers: { Cookie: newCookie } });
+        assert.deepEqual((await history.json() as { data: SyncRecord[] }).data, []);
+      } finally { await restarted.close(); }
+    } finally {
+      await rm(`${root}-old`, { recursive: true, force: true });
+      await rm(dataDirectory, { recursive: true, force: true });
+    }
+  });
+});
+
 test("rolls back and reconciles a bootstrap when persistence commits then reports failure", async () => {
   await withRuleRoot(async (root) => {
     const dataDirectory = await mkdtemp(path.join(tmpdir(), "skillstudio-bootstrap-persist-fail-"));

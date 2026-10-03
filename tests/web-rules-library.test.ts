@@ -179,8 +179,13 @@ test("restorePairedRules restores the session before requesting rules", async ()
 
 test("session restore failures explain whether to re-pair or check the Connector", () => {
   const message = (library as Record<string, unknown>).sessionRestoreErrorMessage as (error: unknown) => string;
-  assert.match(message(new SessionRestoreError("unauthorized")), /重新配对/);
-  assert.match(message(new SessionRestoreError("unavailable")), /Connector.*重试.*重新配对/);
+  const unauthorized = message(new SessionRestoreError("unauthorized"));
+  assert.match(unauthorized, /重启 Connector/);
+  assert.match(unauthorized, /60 秒/);
+  assert.match(unauthorized, /全部仍有效的原目录/);
+  const unavailable = message(new SessionRestoreError("unavailable"));
+  assert.match(unavailable, /Connector.*重试/);
+  assert.doesNotMatch(unavailable, /重新配对/);
 });
 
 test("restore failure notice offers retry and keeps the manual re-pair route visible", () => {

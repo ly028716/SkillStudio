@@ -94,6 +94,12 @@ function sameFileIdentity(first: { dev: number | bigint; ino: number | bigint },
   return String(first.dev) === String(second.dev) && String(first.ino) === String(second.ino);
 }
 
+function sameCanonicalPath(first: string, second: string): boolean {
+  const left = path.resolve(first);
+  const right = path.resolve(second);
+  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
 /**
  * Opens one exact pathname without following its final link, then verifies that
  * the descriptor is the same regular file that was validated under the root.
@@ -209,6 +215,59 @@ export class RuleRepository {
       }
     }
     return restored;
+  }
+
+  /** Re-scan an explicitly selected, previously restored root without changing its ID/profile.
+   * Returns null when the path is not an exact registered root; overlapping roots are never reused.
+   */
+  async reattachRoot(inputPath: string): Promise<RuleScanResult | null> {
+    if (typeof inputPath !== "string" || inputPath.trim() === "" || !path.isAbsolute(inputPath.trim())) {
+      throw new RuleRepositoryError("INVALID_REQUEST", "请输入有效的绝对目录路径。");
+    }
+    const selectedPath = inputPath.trim();
+    const normalizedPath = path.resolve(selectedPath);
+    const pathKey = process.platform === "win32" ? normalizedPath.toLowerCase() : normalizedPath;
+    let state = [...this.roots.values()].find(({ root }) => (process.platform === "win32" ? root.path.toLowerCase() : root.path) === pathKey);
+    if (state === undefined) {
+      // A fresh or unavailable path belongs to the normal addRoot validation
+      // path. Resolve existing aliases only to reject them as non-canonical
+      // rebind requests, never to attach a prior grant through a new path.
+      try {
+        const canonicalPath = await realpath(selectedPath);
+        state = [...this.roots.values()].find(({ root }) => process.platform === "win32"
+          ? root.path.toLowerCase() === canonicalPath.toLowerCase()
+          : root.path === canonicalPath);
+        if (state === undefined) return null;
+        throw new RuleRepositoryError("ROOT_UNAVAILABLE", "所选目录与已授权目录不匹配或无法读取。");
+      } catch (error) {
+        if (error instanceof RuleRepositoryError) throw error;
+        return null;
+      }
+    }
+    try {
+      const initial = await lstat(normalizedPath, { bigint: true });
+      if (!initial.isDirectory() || initial.isSymbolicLink()) throw new Error("not a real directory");
+      const canonicalPath = await realpath(normalizedPath);
+      if (!sameCanonicalPath(canonicalPath, selectedPath)) throw new Error("path is not canonical");
+
+      const canonicalStat = await lstat(canonicalPath, { bigint: true });
+      const currentPath = await realpath(normalizedPath);
+      const current = await lstat(normalizedPath, { bigint: true });
+      if (!canonicalStat.isDirectory() || canonicalStat.isSymbolicLink()
+        || !current.isDirectory() || current.isSymbolicLink() || !sameCanonicalPath(currentPath, canonicalPath)
+        || !sameFileIdentity(initial, state) || !sameFileIdentity(canonicalStat, state)
+        || !sameFileIdentity(current, state)) {
+        throw new Error("registered directory identity changed");
+      }
+      const scan = await this.scan(state.root.id);
+      if (scan.issues.some(({ code, relativePath }) => code === "UNREADABLE_DIRECTORY" && relativePath === ".")) {
+        throw new RuleRepositoryError("ROOT_UNAVAILABLE", "目录不存在或无法读取。");
+      }
+      return scan;
+    } catch (error) {
+      if (error instanceof RuleRepositoryError) throw error;
+      throw new RuleRepositoryError("ROOT_UNAVAILABLE", "所选目录与已授权目录不匹配或无法读取。");
+    }
   }
 
   async addRoot(inputPath: string, discoveryProfile: RuleRootDiscoveryProfile = "project"): Promise<RuleScanResult> {

@@ -73,9 +73,9 @@ export async function restorePairedRules(api: ConnectorSessionClient): Promise<R
 
 export function sessionRestoreErrorMessage(error: unknown): string {
   if (error instanceof SessionRestoreError && error.reason === "unauthorized") {
-    return "没有找到有效的本机授权会话 Cookie。请重新配对；若你刚配对过，请检查浏览器是否允许本机 Cookie。";
+    return "没有找到有效的本机授权会话 Cookie。若需恢复原授权，请重启 Connector，在 60 秒内输入 bootstrap token 并重新选中全部仍有效的原目录；若你刚配对过，请检查浏览器是否允许本机 Cookie。";
   }
-  return "无法恢复本机授权会话。请确认本地 Connector 正在运行后重试，或手动重新配对。";
+  return "无法连接本机 Connector。请确认本地 Connector 正在运行后重试。";
 }
 
 export function createSessionRestoreLoader(api: ConnectorSessionClient, callbacks: {

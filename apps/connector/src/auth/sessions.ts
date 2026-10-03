@@ -99,16 +99,37 @@ export class RuleSessionStore {
     return reservation;
   }
 
-  async commitBootstrap(reservation: symbol, rootIds: string[] = []): Promise<string | null> {
+  async commitBootstrap(reservation: symbol, rootIds: string[] = [], reboundRootIds: string[] = []): Promise<string | null> {
     if (this.bootstrapState !== "reserved" || this.reservation !== reservation) return null;
     if (this.now() - this.issuedAt >= 60_000) return null;
+    const rootIdSet = new Set(rootIds);
+    let existingSession: { tokenHash: string; id: string; rootIds: Set<string> } | undefined;
+    if (reboundRootIds.length > 0) {
+      const rebound = new Set(reboundRootIds);
+      if (rebound.size !== reboundRootIds.length || [...rebound].some((id) => !rootIdSet.has(id))) return null;
+      const owners = [...this.sessions.entries()].filter(([, session]) => [...rebound].some((id) => session.rootIds.has(id)));
+      if (owners.length !== 1) return null;
+      const [tokenHash, session] = owners[0]!;
+      // Rebind only a complete prior grant. This keeps the retained sync history
+      // from disclosing root paths that the new session did not explicitly select.
+      if ([...rebound].some((id) => !session.rootIds.has(id))
+        || [...session.rootIds].some((id) => !rootIdSet.has(id))) return null;
+      existingSession = { tokenHash, ...session };
+    }
     this.bootstrapState = "used";
     this.reservation = undefined;
     const token = randomBytes(32).toString("base64url");
     const tokenHash = sessionHash(token);
-    this.sessions.set(tokenHash, { id: randomUUID(), rootIds: new Set(rootIds) });
+    const previousSessions = new Map([...this.sessions].map(([key, value]) => [key, { id: value.id, rootIds: new Set(value.rootIds) }]));
+    if (existingSession !== undefined) this.sessions.delete(existingSession.tokenHash);
+    this.sessions.set(tokenHash, { id: existingSession?.id ?? randomUUID(), rootIds: rootIdSet });
     try { await this.persistSessions?.(this.exportPersistedSessions()); }
-    catch (error) { this.sessions.delete(tokenHash); this.bootstrapState = "ready"; throw error; }
+    catch (error) {
+      this.sessions.clear();
+      for (const [key, value] of previousSessions) this.sessions.set(key, value);
+      this.bootstrapState = "ready";
+      throw error;
+    }
     return token;
   }
 

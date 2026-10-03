@@ -736,3 +736,20 @@ test("manual project root registration retains canonical symlink compatibility",
   assert.equal(scan.root.path, target);
   assert.equal(scan.rules.length, 1);
 });
+
+test("reattaching an existing root requires the canonical path, not a symlink alias", async (t) => {
+  const parent = await temporaryRoot(t);
+  const target = await temporaryRoot(t);
+  const alias = path.join(parent, "alias");
+  await symlink(target, alias, "junction");
+  const original = new RuleRepository();
+  const registered = await original.addRoot(target);
+  const restored = new RuleRepository();
+  const grants = original.exportRootGrants();
+  await restored.restoreRoots(grants);
+
+  await assert.rejects(restored.reattachRoot(alias), (error: unknown) =>
+    error instanceof RuleRepositoryError && error.code === "ROOT_UNAVAILABLE");
+  assert.equal((await restored.reattachRoot(target))?.root.id, registered.root.id);
+  assert.equal((await restored.reattachRoot(`${target}${path.sep}`))?.root.id, registered.root.id);
+});
