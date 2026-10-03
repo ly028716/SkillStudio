@@ -16,7 +16,6 @@ RUN npm run build --workspace=@skillstudio/contracts \
  && npm run build --workspace=@skillstudio/harness-core \
  && npm run build --workspace=@skillstudio/connector \
  && npm run build --workspace=@skillstudio/web
-RUN node -e "const fs = require('node:fs'); const path = 'packages/contracts/package.json'; const pkg = JSON.parse(fs.readFileSync(path, 'utf8')); pkg.exports['.'].default = './dist/index.js'; fs.writeFileSync(path, JSON.stringify(pkg, null, 2) + '\n');"
 RUN npm prune --omit=dev
 
 FROM node:22-alpine AS connector
@@ -38,7 +37,7 @@ COPY --from=build /app/packages/harness-core/dist ./packages/harness-core/dist
 
 EXPOSE 4317
 
-CMD ["node", "apps/connector/dist/index.js"]
+CMD ["node", "--conditions=production", "apps/connector/dist/index.js"]
 
 FROM nginx:stable-alpine AS web
 

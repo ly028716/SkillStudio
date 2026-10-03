@@ -1,52 +1,77 @@
-# Docker Desktop 本地部署
+# Docker Desktop 部署与镜像分发
 
-Docker Compose 在本机启动 Web 页面和 Connector。页面端口只绑定到 `127.0.0.1`；Connector 仅在 Compose 内部网络可见。Connector 容器挂载当前项目及 Claude、Codex、Agent Skills、Trae、WorkBuddy 和 DeepSeek Harness 用户配置目录，仍需在页面中明确勾选规则目录才会扫描。
+Docker Compose 启动 Web 与 Connector。浏览器端口仅绑定本机回环地址；Connector 只加入 Compose 内部网络。规则文件保存在主机授权目录，配对授权与同步历史保存在 Docker 命名卷。
 
-## Windows PowerShell
+## Windows 一键安装
 
-在仓库根目录运行：
+确保 Docker Desktop 显示 **Engine running**，在仓库根目录运行：
 
 ```powershell
-$token = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
-$hostHome = $env:USERPROFILE -replace '\\', '/'
-@"
-SKILLSTUDIO_HOST_HOME=$hostHome
-SKILLSTUDIO_BOOTSTRAP_TOKEN=$token
-SKILLSTUDIO_WEB_PORT=8080
-"@ | Set-Content -Encoding ascii .env
+.\deploy\install.ps1
+```
 
-docker compose up --build -d
+脚本首次运行会生成 `.env` 和随机 bootstrap token，尝试拉取 GHCR 上的 `edge` 镜像；镜像暂不可用时会自动从当前源码构建。启动完成后脚本打印 Web 地址和配对 token。打开打印的地址，在 Connector 启动后 60 秒内输入该 token，并只勾选确实需要的规则目录。重复运行脚本时，如果 Connector 容器未重建，脚本会重启它以重新打开配对窗口。
+
+如需强制使用本地源码构建：
+
+```powershell
+.\deploy\install.ps1 -Build
+```
+
+`.env` 保存主机目录、端口和 bootstrap token，不会提交到 Git。保留此文件以便重启后重新配对；不要分享 token。安装后可用以下命令检查状态和日志：
+
+```powershell
 docker compose ps
+docker compose logs -f connector web
 ```
 
-打开 <http://localhost:8080>。配对时将 `.env` 中的 `SKILLSTUDIO_BOOTSTRAP_TOKEN` 输入页面。`.env` 已被 Git 忽略，切勿分享其中的 token。
+## 镜像发布与升级
 
-停止服务但保留授权和同步历史：
+GitHub Actions 在 `main` 上安装依赖、执行类型检查、应用构建及两个 Docker target 构建；全部成功后把 `connector` 与 `web` 镜像发布到 `ghcr.io/ly028716/skillstudio-connector` 和 `ghcr.io/ly028716/skillstudio-web`。`main` 推送生成 `edge` 标签；形如 `v1.2.3` 的 Git 标签生成版本标签和 `latest`。镜像构建支持 `linux/amd64` 与 `linux/arm64`。
+
+GHCR 新建的软件包默认可见性可能不是公开。若希望未登录的 Docker Desktop 用户直接拉取镜像，请在 GitHub 仓库的 **Packages** 中把这两个镜像包设为 Public；私有包用户需先执行 `docker login ghcr.io`。`install.ps1` 遇到拉取失败会尝试本地构建，因此从仓库源码安装仍可继续。
+
+在仓库源码目录执行 `git pull` 更新后，再运行 `.\deploy\install.ps1`；它会先拉取当前 `.env` 指定的镜像标签，再启动更新后的容器。也可以在 `.env` 中设置 `SKILLSTUDIO_IMAGE_TAG=v1.2.3` 固定版本。修改 `.env` 后，Compose 需要重建 Connector 容器才能读取新环境变量：
 
 ```powershell
-docker compose down
+docker compose up -d --force-recreate connector
 ```
 
-Connector 会话授权、已授权根目录配置和最近 100 条同步结果保存在 Compose 命名卷 `skillstudio-data` 中。普通容器重建或 `docker compose down` 不会删除该卷，因此 Connector 重启后浏览器会尝试恢复已配对会话。根目录恢复时会重新核对原路径和文件系统身份；路径不可用或目录已被替换时，该根不会恢复授权，需要修正挂载后重新配对。
+## 授权目录和数据保留
 
-如果浏览器 Cookie 被清除或会话显示未授权，保留 `.env` 中的 bootstrap token，并重启 Connector 以重新打开一次 60 秒配对窗口：
+`.env` 中 `SKILLSTUDIO_HOST_HOME` 默认由安装脚本设置为 `%USERPROFILE%`。Connector 把该主机目录下的 `.claude`、`.codex`、`.agents`、`.trae-cn`、`.codebuddy` 和 `.dsh` 挂载到容器内；当前项目目录挂载到 `/workspace`。Trae 用户规则建议位置为 `%USERPROFILE%\.trae-cn\user_rules`，WorkBuddy 配置位于 `%USERPROFILE%\.codebuddy`，DeepSeek Harness 配置位于 `%USERPROFILE%\.dsh`。Qoder 当前只扫描项目内 `.qoder\rules\*.md`。
+
+Docker Desktop 必须能访问仓库所在磁盘和 `SKILLSTUDIO_HOST_HOME`。规则候选只检查目录是否存在，只有用户在页面明确勾选并配对后才扫描。若宿主配置目录尚不存在，Compose 的 bind mount 会创建空目录；目录可在候选中显示为可用，但只有用户明确授权后才会扫描。
+
+Connector 的会话摘要、根目录身份和最近 100 条同步记录存放在命名卷 `skillstudio-data` 的 `/var/lib/skillstudio`。规则正文不复制到该卷。`docker compose down` 或容器重建保留授权和历史；根目录重启恢复时必须匹配原规范路径及文件系统身份。暂时不可用的根目录不会进入活动授权，但其待复验记录和历史会保留；路径被替换、目录身份改变或授权会话过期时，相关授权与历史会被清除。根目录恢复可用后重启 Connector，会按原身份复验并恢复可见历史。
+
+浏览器 Cookie 被清除后，保留 `.env` 中的 token，重启 Connector 并重新选择之前完整的根目录集合：
 
 ```powershell
 docker compose restart connector
 ```
 
-在页面中输入同一个 token，重新选择此前授权的全部目录后配对。Connector 仅在每个目录规范路径和文件系统身份均与已保存授权一致时复用原 root/session ID；成功后会签发新 Cookie，原 Cookie 失效，同步历史继续保留。目录身份变化时不会继承原授权；若替换发生在 Connector 停止期间，启动时会清理无法验证的授权及关联历史，之后重新选择该路径会作为新授权开始，不恢复旧历史。
+若更换了 `.env` 中的 token，用 `docker compose up -d --force-recreate connector` 让容器读取新值。目录身份不匹配时不会继承原授权或历史，需要作为新目录重新配对。
 
-首次升级到带持久化状态的版本时，旧容器内存里的授权和历史无法迁移，升级后请重新配对一次。后续部署请保留 `.env` 中的 bootstrap token；若遗失或更换 token，需要更新配置并重新配对。
+停止但保留数据：
 
-如需彻底清除 Connector 保存的会话授权与同步历史，可运行：
+```powershell
+docker compose down
+```
+
+彻底清除授权及同步历史：
 
 ```powershell
 docker compose down -v
 ```
 
-该命令会删除 Compose 命名卷 `skillstudio-data`；下次启动会创建空状态并要求重新配对。它不会删除主机上的规则文件。
+`down -v` 会删除 `skillstudio-data`；规则文件仍保留在主机目录。更换 Web 端口只需修改 `.env` 中的 `SKILLSTUDIO_WEB_PORT`，再运行 `docker compose up -d`。
 
-默认将主机 `%USERPROFILE%\.claude`、`.codex`、`.agents`、`.trae-cn`、`.codebuddy` 和 `.dsh` 分别挂载到 Connector 容器对应的 `/root/...` 路径；当前项目目录挂载到 `/workspace`。Trae 用户规则建议位置为 `%USERPROFILE%\.trae-cn\user_rules`，WorkBuddy 用户配置位于 `%USERPROFILE%\.codebuddy`，DeepSeek Harness 用户配置位于 `%USERPROFILE%\.dsh`。Qoder 当前仅扫描项目内 `.qoder\rules\*.md`，不建议或扫描全局目录。规则文件保存在这些主机目录中。要换 UI 端口，修改 `.env` 中的 `SKILLSTUDIO_WEB_PORT` 后重新运行 `docker compose up -d`。
+## 故障排查
 
-如果任一宿主配置目录尚不存在，先在主机创建对应目录，再启动 Compose。Docker Desktop 必须允许访问项目盘和用户配置目录。候选目录只会在用户明确勾选授权后读取；候选发现阶段仅检查目录是否存在，不枚举其内容。同步预览仍只保存在内存中，5 分钟过期且只能确认一次；重启不会恢复未确认的预览。持久化数据位于容器内 `/var/lib/skillstudio`，由 Docker 命名卷管理，不包含规则正文或标题。
+- `Docker CLI is not installed`：安装 Docker Desktop，确认 `docker --version` 可用。
+- Docker Engine 未运行：启动 Docker Desktop，等待 **Engine running** 后重试。
+- 页面无法打开：查看 `docker compose ps` 与 `docker compose logs -f web`；端口冲突时修改 `SKILLSTUDIO_WEB_PORT`。
+- 页面无法连接 Connector：查看 `docker compose logs -f connector`；`web` 会等待 Connector 健康检查通过后再启动。
+- 宿主目录候选不可用：检查 `.env` 的 `SKILLSTUDIO_HOST_HOME`，以及 Docker Desktop 对该磁盘的访问权限。
+- 拉取 GHCR 失败：确认包是公开的，或 `docker login ghcr.io`；从仓库源码运行 `.\deploy\install.ps1 -Build` 可跳过预构建镜像。

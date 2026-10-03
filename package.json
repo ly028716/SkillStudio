@@ -3,6 +3,9 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22.12.0 <26"
+  },
   "workspaces": [
     "apps/*",
     "packages/*"
@@ -11,8 +14,12 @@
     "test": "tsx --test tests/*.test.ts",
     "typecheck": "tsc -b",
     "build": "npm run typecheck && npm run build --workspaces --if-present",
+    "dev": "node scripts/run-local.mjs development",
+    "start": "node scripts/run-local.mjs production",
     "dev:connector": "npm run dev --workspace=@skillstudio/connector",
-    "dev:web": "npm run dev --workspace=@skillstudio/web"
+    "dev:web": "npm run dev --workspace=@skillstudio/web",
+    "start:connector": "npm run start --workspace=@skillstudio/connector",
+    "preview:web": "npm run preview --workspace=@skillstudio/web"
   },
   "devDependencies": {
     "@types/node": "^22.20.2",

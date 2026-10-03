@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "tsx src/index.ts",
-    "build": "tsc -p tsconfig.json"
+    "build": "tsc -p tsconfig.json",
+    "start": "node --conditions=production dist/index.js"
   },
   "dependencies": {
     "@skillstudio/contracts": "file:../../packages/contracts",

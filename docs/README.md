@@ -11,7 +11,8 @@
 5. [规则转换与确认同步实施计划](superpowers/plans/2026-09-29-rule-conversion-and-confirmed-sync.md)：转换器、目标仓库、预览服务、HTTP 与 Web 任务。
 6. [Claude Code 与 Codex 宿主规则发现设计](superpowers/specs/2026-10-03-host-specific-rule-discovery-design.md)：标准用户目录候选、显式授权及 Claude 自定义规则发现。
 7. [宿主规则发现实施计划](superpowers/plans/2026-10-03-host-specific-rule-discovery.md)：候选查询、授权根范围、Claude Rules、配对界面、适配器证据与发布验证。
-8. [开发说明](development.md)：本地启动、默认未选中的三个标准目录候选、`CLAUDE_CONFIG_DIR`、手动项目根、配对授权、预览确认和规则写入边界；路径建议不自动授权，宿主加载验证仍不支持。
+8. [开发说明](development.md)：Node/npm 安装、单命令本地启动、构建预览、默认未选中的用户目录候选、配对授权与规则写入边界。
+9. [Docker 部署说明](deployment-docker.md)：Windows 一键初始化、Docker Desktop 部署、GHCR 镜像和本地构建回退、数据卷与重启恢复。
 
 ## 历史规格与背景
 

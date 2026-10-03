@@ -78,3 +78,16 @@ SkillStudio 帮助同时使用多个 AI Coding 工具的个人开发者维护分
 开发命令、安全边界和配对方式见[开发说明](docs/development.md)。早期 Harness 能力基线仍可在 [ADR 0001](docs/decisions/0001-harness-capability-baseline.md) 查阅；它不代表当前规则库具有运行宿主或验证规则加载的能力。
 
 Docker Desktop 本地部署见[Docker 部署说明](docs/deployment-docker.md)。
+
+## 快速开始
+
+本地开发需要 Node.js `>=22.12.0 <26` 和 npm：
+
+```powershell
+npm ci
+npm run dev
+```
+
+一个终端会启动 Web 与 Connector 并打印一次性配对 token。打开 <http://127.0.0.1:5173>，在 60 秒内输入 token。
+
+Windows Docker Desktop 用户可在仓库根目录运行 `.\deploy\install.ps1`。脚本会初始化 `.env`、拉取 GHCR 镜像（未发布或不可用时从本地源码构建），并打印访问地址和配对 token。安装细节、升级及数据保留说明见[部署文档](docs/deployment-docker.md)。
