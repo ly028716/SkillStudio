@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 
 import type { CreateRuleRequest, RuleDetail, RuleFormat, WritableRuleFormat, RuleRoot, RuleRootSuggestion, RootSuggestionId, RuleSummary, RuleWriteConflict, SyncRecord } from "@skillstudio/contracts";
-import { ConnectorUnavailableError, PairingRequestError, RuleWriteConflictError, RuleWriteRequestError, type ConnectorSessionClient } from "../../api/client.js";
+import { ConnectorUnavailableError, PairingRequestError, RuleWriteConflictError, RuleWriteRequestError, SessionRestoreError, type ConnectorSessionClient } from "../../api/client.js";
 import { SyncPreviewPanel, SyncRecordsView, syncOutcomeLabel } from "../sync/SyncPreviewPanel.js";
 
 export interface RuleFilters { query: string; rootId: string; format: "all" | RuleFormat; }
@@ -69,6 +69,43 @@ export function suggestionHostLabel(host: string, suggestionId?: string): string
 export async function restorePairedRules(api: ConnectorSessionClient): Promise<RuleSummary[]> {
   await api.restoreSession();
   return api.getRules();
+}
+
+export function sessionRestoreErrorMessage(error: unknown): string {
+  if (error instanceof SessionRestoreError && error.reason === "unauthorized") {
+    return "没有找到有效的本机授权会话 Cookie。请重新配对；若你刚配对过，请检查浏览器是否允许本机 Cookie。";
+  }
+  return "无法恢复本机授权会话。请确认本地 Connector 正在运行后重试，或手动重新配对。";
+}
+
+export function createSessionRestoreLoader(api: ConnectorSessionClient, callbacks: {
+  onRules: (rules: RuleSummary[]) => void;
+  onError: (message: string) => void;
+  onSettled: () => void;
+}) {
+  let generation = 0;
+  return {
+    invalidate() { generation++; },
+    async restore(): Promise<void> {
+      const request = ++generation;
+      try {
+        const rules = await restorePairedRules(api);
+        if (request === generation) { callbacks.onRules(rules); callbacks.onError(""); }
+      } catch (error) {
+        if (request === generation) callbacks.onError(sessionRestoreErrorMessage(error));
+      } finally {
+        if (request === generation) callbacks.onSettled();
+      }
+    },
+  };
+}
+
+export function SessionRestoreNotice({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return <div className="session-restore-error" role="alert">
+    <p className="pairing-error">{message}</p>
+    <button className="pair-button" type="button" onClick={onRetry}>重试恢复</button>
+    <p>也可以在下方手动重新配对。</p>
+  </div>;
 }
 
 export function loadSyncRecords(api: ConnectorSessionClient): Promise<SyncRecord[]> {
@@ -142,6 +179,8 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
   const [checkingSuggestions, setCheckingSuggestions] = useState(false);
   const [suggestionError, setSuggestionError] = useState("");
   const [restoringSession, setRestoringSession] = useState(true);
+  const [restoreError, setRestoreError] = useState("");
+  const [restoreAttempt, setRestoreAttempt] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detailState, setDetailState] = useState<RuleDetailState>({ status: "idle" });
   const [detailRequest, setDetailRequest] = useState(0);
@@ -174,13 +213,16 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
   }, [detailLoader, detailRequest, rules, selectedId]);
 
   useEffect(() => {
-    let current = true;
-    void restorePairedRules(api).then(
-      (restored) => { if (current) { setRules(restored); setRoots(api.getRoots()); } },
-      () => undefined,
-    ).finally(() => { if (current) setRestoringSession(false); });
-    return () => { current = false; };
-  }, [api]);
+    const loader = createSessionRestoreLoader(api, {
+      onRules: (restored) => { setRules(restored); setRoots(api.getRoots()); },
+      onError: setRestoreError,
+      onSettled: () => setRestoringSession(false),
+    });
+    setRestoringSession(true);
+    setRestoreError("");
+    void loader.restore();
+    return () => loader.invalidate();
+  }, [api, restoreAttempt]);
 
   const paired = rules !== null;
   useEffect(() => {
@@ -203,7 +245,8 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
     syncRecordsLoader.invalidate();
     detailLoader.invalidate();
     setPairing(true); setPairingError(""); setRules(null); setSelectedId(null); setSyncOpen(false); setLastSyncRecord(null); setSyncRecords(null); setSyncRecordsError("");
-    try { setRules(await pairAndLoadRules(api, bootstrapToken.trim(), roots, selectedSuggestionIds)); setRoots(api.getRoots()); setBootstrapToken(""); } catch (error) { setPairingError(pairingErrorMessage(error)); } finally { setPairing(false); }
+    setRestoreError("");
+    try { setRules(await pairAndLoadRules(api, bootstrapToken.trim(), roots, selectedSuggestionIds)); setRoots(api.getRoots()); setBootstrapToken(""); setRestoreError(""); } catch (error) { setPairingError(pairingErrorMessage(error)); } finally { setPairing(false); }
   }
 
   async function checkSuggestions() {
@@ -316,6 +359,7 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
     {rules === null && restoringSession && <div className="state-panel loading"><span className="pulse" aria-hidden="true" /><div><p className="eyebrow">SESSION</p><h2>正在恢复已配对会话</h2><p>若会话仍有效，将直接恢复规则索引。</p></div></div>}
     {rules === null && !restoringSession && <section className="pairing-panel" aria-labelledby="pairing-title">
       <p className="eyebrow">SESSION PAIRING</p><h2 id="pairing-title">配对本次规则会话</h2>
+      {restoreError && <SessionRestoreNotice message={restoreError} onRetry={() => setRestoreAttempt((attempt) => attempt + 1)} />}
       <p>输入一次性 bootstrap token，选择常见规则目录或手动输入本地根目录。连接器使用本机 HttpOnly 会话 Cookie 保存授权，刷新页面或重启浏览器后会尝试恢复。</p>
       <label>Bootstrap token<input type="password" autoComplete="off" value={bootstrapToken} disabled={pairing || checkingSuggestions}
         onChange={(event) => { setBootstrapToken(event.target.value); setSuggestions([]); setSelectedSuggestionIds([]); setSuggestionError(""); setPairingError(""); }} /></label>

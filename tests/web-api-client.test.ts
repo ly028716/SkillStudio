@@ -404,11 +404,14 @@ test("restores the active session roots from the cookie without a browser-held t
 });
 
 test("restoreSession rejects an unauthorized or malformed session response", async () => {
-  const unauthorized = client.createConnectorSessionClient(async () => response({ code: "UNAUTHORIZED", message: "No session" }, false), "");
-  await assert.rejects(unauthorized.restoreSession(), client.ConnectorUnavailableError);
+  const unauthorized = client.createConnectorSessionClient(async () => ({ ...response({ code: "UNAUTHORIZED", message: "No session" }, false), status: 401 }), "");
+  await assert.rejects(unauthorized.restoreSession(), (error: unknown) => error instanceof client.SessionRestoreError && error.reason === "unauthorized");
+  assert.deepEqual(unauthorized.getRoots(), []);
   const malformed = client.createConnectorSessionClient(async () => response({ schemaVersion: "2026-09-10", requestId: "session", data: { roots: [{ id: 42 }] } }), "");
-  await assert.rejects(malformed.restoreSession(), client.ConnectorUnavailableError);
+  await assert.rejects(malformed.restoreSession(), (error: unknown) => error instanceof client.SessionRestoreError && error.reason === "unavailable");
   assert.deepEqual(malformed.getRoots(), []);
+  const offline = client.createConnectorSessionClient(async () => { throw new TypeError("offline"); }, "");
+  await assert.rejects(offline.restoreSession(), (error: unknown) => error instanceof client.SessionRestoreError && error.reason === "unavailable");
 });
 
 test("sync client rejects malformed responses and preserves distinct service errors", async () => {

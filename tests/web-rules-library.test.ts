@@ -6,7 +6,7 @@ import test from "node:test";
 
 import type { ConnectorSessionClient } from "../apps/web/src/api/client.js";
 import { createConnectorSessionClient } from "../apps/web/src/api/client.js";
-import { SyncRequestError } from "../apps/web/src/api/client.js";
+import { SessionRestoreError, SyncRequestError } from "../apps/web/src/api/client.js";
 import type { RuleDetail, RuleSummary, SyncPreview, SyncRecord } from "@skillstudio/contracts";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -175,6 +175,50 @@ test("restorePairedRules restores the session before requesting rules", async ()
     getRules: async () => { calls.push("rules"); return rules; } } as unknown as ConnectorSessionClient;
   assert.deepEqual(await restorePairedRules(api), rules);
   assert.deepEqual(calls, ["session", "rules"]);
+});
+
+test("session restore failures explain whether to re-pair or check the Connector", () => {
+  const message = (library as Record<string, unknown>).sessionRestoreErrorMessage as (error: unknown) => string;
+  assert.match(message(new SessionRestoreError("unauthorized")), /重新配对/);
+  assert.match(message(new SessionRestoreError("unavailable")), /Connector.*重试.*重新配对/);
+});
+
+test("restore failure notice offers retry and keeps the manual re-pair route visible", () => {
+  const Notice = (library as Record<string, unknown>).SessionRestoreNotice as Parameters<typeof createElement>[0];
+  let retries = 0;
+  const props = { message: "恢复失败，请重新配对", onRetry: () => { retries++; } };
+  const markup = renderToStaticMarkup(createElement(Notice, props));
+  assert.match(markup, /role="alert"/);
+  assert.match(markup, /重试恢复/);
+  assert.match(markup, /下方手动重新配对/);
+  const renderNotice = (library as Record<string, unknown>).SessionRestoreNotice as (props: typeof props) => { props: { children: Array<{ props: { onClick?: () => void } }> } };
+  renderNotice(props).props.children[1]!.props.onClick?.();
+  assert.equal(retries, 1);
+});
+
+test("a newer session restore retry invalidates stale results from an older attempt", async () => {
+  const createLoader = (library as Record<string, unknown>).createSessionRestoreLoader as (api: ConnectorSessionClient, callbacks: {
+    onRules: (value: RuleSummary[]) => void; onError: (value: string) => void; onSettled: () => void;
+  }) => { restore(): Promise<void>; invalidate(): void };
+  const resolvers: Array<() => void> = [];
+  const api = { restoreSession: () => new Promise<void>((resolve) => resolvers.push(resolve)),
+    getRoots: () => [], getRules: async () => rules } as unknown as ConnectorSessionClient;
+  let shown: RuleSummary[] = [];
+  const errors: string[] = [];
+  let settled = 0;
+  const loader = createLoader(api, { onRules: (value) => { shown = value; }, onError: (value) => errors.push(value), onSettled: () => { settled++; } });
+  const older = loader.restore();
+  const latest = loader.restore();
+  resolvers[0]!();
+  await older;
+  assert.deepEqual(shown, []);
+  assert.deepEqual(errors, []);
+  assert.equal(settled, 0);
+  resolvers[1]!();
+  await latest;
+  assert.deepEqual(shown, rules);
+  assert.deepEqual(errors, [""]);
+  assert.equal(settled, 1);
 });
 
 test("loadRuleDetail returns an explicit error state when detail retrieval fails", async () => {

@@ -52,6 +52,13 @@ export class ConnectorUnavailableError extends Error {
   }
 }
 
+export class SessionRestoreError extends Error {
+  constructor(readonly reason: "unauthorized" | "unavailable") {
+    super(reason === "unauthorized" ? "No active local session" : "Unable to restore the local session");
+    this.name = "SessionRestoreError";
+  }
+}
+
 export class PairingRequestError extends Error {
   constructor(readonly code: string, message: string) {
     super(message);
@@ -466,11 +473,25 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
       return authorizedRoots.map((root) => ({ ...root }));
     },
     async restoreSession() {
-      const session = await getRuleData(fetchImpl, baseUrl, "/api/session", (value): value is { roots: RuleRoot[] } =>
-        isRecord(value) && Array.isArray(value.roots) && value.roots.every(isRuleRoot),
-      );
-      authorizedRoots = session.roots;
-      return [...authorizedRoots];
+      try {
+        const response = await fetchImpl(`${resolveConnectorBaseUrl(baseUrl)}/api/session`, {
+          credentials: "same-origin",
+          headers: { Accept: "application/json" },
+        });
+        if (response.status === 401) {
+          authorizedRoots = [];
+          throw new SessionRestoreError("unauthorized");
+        }
+        if (!response.ok) throw new SessionRestoreError("unavailable");
+        const envelope: unknown = await response.json();
+        if (!isEnvelope(envelope) || !isRecord(envelope.data) || !Array.isArray(envelope.data.roots)
+          || !envelope.data.roots.every(isRuleRoot)) throw new SessionRestoreError("unavailable");
+        authorizedRoots = envelope.data.roots;
+        return [...authorizedRoots];
+      } catch (error) {
+        if (error instanceof SessionRestoreError) throw error;
+        throw new SessionRestoreError("unavailable");
+      }
     },
     getRules(options = {}) {
       return getRuleData(fetchImpl, baseUrl, rulePath(options), (value): value is RuleSummary[] => Array.isArray(value) && value.every(isRuleSummary));
