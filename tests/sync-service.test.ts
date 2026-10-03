@@ -90,6 +90,36 @@ test("completed sync history survives service reconstruction while previews and 
   await assert.rejects(restarted.confirm("session-persistent", preview.previewId, () => true), isCode("NOT_FOUND"));
 });
 
+test("history persistence failure after a target write keeps the successful result status", async (t) => {
+  const { root, repository, request } = await setup(t);
+  const dataDirectory = await mkdtemp(path.join(os.tmpdir(), "skillstudio-sync-history-warning-"));
+  t.after(async () => rm(dataDirectory, { recursive: true, force: true }));
+  const stateStore = new ConnectorStateStore(dataDirectory);
+  await stateStore.save({ roots: repository.exportRootGrants(),
+    sessions: [{ id: "session-history-fails", tokenHash: "d".repeat(64), rootIds: [request.targetRootId] }], syncRecords: [] });
+  const service = new RuleSyncService(repository);
+  let failOnce = true;
+  service.setPersistence(async (histories) => {
+    if (failOnce) { failOnce = false; throw new Error("injected history persistence failure"); }
+    await stateStore.update((current) => ({ ...current, syncRecords: histories }));
+  });
+  const preview = await service.createPreview("session-history-fails", request);
+  const result = await service.confirm("session-history-fails", preview.previewId, () => true);
+  assert.equal(result.status, "created");
+  assert.match(result.reason ?? "", /history|历史.*持久/i);
+  assert.equal(result.errorCode, undefined);
+  assert.equal(service.listRecords("session-history-fails").length, 1);
+  assert.equal(service.listRecords("session-history-fails")[0]?.status, "created");
+  assert.equal(await readFile(path.join(root, "target", "CLAUDE.md"), "utf8"), preview.content);
+  await assert.rejects(service.confirm("session-history-fails", preview.previewId, () => true), isCode("NOT_FOUND"));
+
+  const nextPreview = await service.createPreview("session-history-fails", { ...request, targetDirectory: "target-again" });
+  await service.confirm("session-history-fails", nextPreview.previewId, () => true);
+  const restarted = new RuleSyncService(repository);
+  restarted.restoreHistory((await stateStore.load()).syncRecords, new Set(["session-history-fails"]));
+  assert.match(restarted.listRecords("session-history-fails").find(({ id }) => id === preview.previewId)?.reason ?? "", /历史.*持久/);
+});
+
 test("mutating the returned preview cannot change the server-side confirmed content or path", async (t) => {
   const { root, service, request } = await setup(t);
   const preview = await service.createPreview("session-a", request);

@@ -8,6 +8,7 @@ import type { RuleRootDiscoveryProfile } from "../rules/formats.js";
 
 const STATE_VERSION = 1;
 const MAX_RECORDS_PER_SESSION = 100;
+export const SYNC_HISTORY_PERSISTENCE_WARNING = "目标已成功写入，但同步历史未能持久保存。";
 const profiles = new Set<RuleRootDiscoveryProfile>([
   "project", "claude-user", "codex-user", "agent-skills-user", "trae-user", "workbuddy-user", "deepseek-harness-user",
 ]);
@@ -88,7 +89,7 @@ function validateSnapshot(value: unknown): ConnectorStateSnapshot {
     histories.add(candidate.sessionId);
     syncRecords.push({ sessionId: candidate.sessionId, records: candidate.records.map((record) => ({
       ...record, source: { ...record.source, title: "" }, target: { ...record.target },
-      ...(record.reason === undefined ? {} : { reason: "同步操作未完成。" }),
+      ...(record.reason === undefined ? {} : { reason: record.reason === SYNC_HISTORY_PERSISTENCE_WARNING ? SYNC_HISTORY_PERSISTENCE_WARNING : "同步操作未完成。" }),
     })) });
   }
   return { roots, sessions, syncRecords };
@@ -167,11 +168,13 @@ export class ConnectorStateStore {
       finally { await handle.close(); }
       await rename(temporary, this.filePath);
       created = false;
+      // A later directory fsync error must not leave memory describing the old
+      // snapshot while the atomically replaced file already contains this one.
+      this.state = structuredClone(next);
       if (process.platform !== "win32") {
         const directoryHandle = await open(this.directory, "r");
         try { await directoryHandle.sync(); } finally { await directoryHandle.close(); }
       }
     } finally { if (created) await unlink(temporary).catch(() => undefined); }
-    this.state = structuredClone(next);
   }
 }

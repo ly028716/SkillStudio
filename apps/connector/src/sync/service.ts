@@ -3,7 +3,7 @@ import path from "node:path";
 import { CONTRACT_SCHEMA_VERSION, type CreateSyncPreviewRequest, type SyncPreview, type SyncRecord, type SyncSource } from "@skillstudio/contracts";
 import { convertRule } from "../rules/converters.js";
 import { RuleRepository, RuleRepositoryError } from "../rules/repository.js";
-import type { ConnectorStateStore, PersistedSyncHistory } from "../state/store.js";
+import { SYNC_HISTORY_PERSISTENCE_WARNING, type ConnectorStateStore, type PersistedSyncHistory } from "../state/store.js";
 
 const TTL = 300_000;
 const MAX_BYTES = 1024 * 1024;
@@ -194,7 +194,10 @@ export class RuleSyncService {
     records.unshift(record);
     if (records.length > 100) records.length = 100;
     this.records.set(sessionId, records);
-    await this.persistHistory?.(this.exportPersistedHistory());
+    try { await this.persistHistory?.(this.exportPersistedHistory()); }
+    catch {
+      record.reason = error === undefined ? SYNC_HISTORY_PERSISTENCE_WARNING : `${record.reason ?? "同步操作未完成。"} ${SYNC_HISTORY_PERSISTENCE_WARNING}`;
+    }
     return { ...record, source: { ...record.source }, target: { ...record.target } };
   }
 }

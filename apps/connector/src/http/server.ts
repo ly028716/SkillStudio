@@ -283,6 +283,9 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
         writeJson(response, 401, unauthorized(id));
         return;
       }
+      let registration: Awaited<ReturnType<typeof addBootstrapRoots>> | undefined;
+      let persistenceAttempted = false;
+      let sessionToken: string | null = null;
       try {
         const body = await readJsonBody(request);
         if (!isBootstrapRequest(body)) {
@@ -290,24 +293,44 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
           sessions.abortBootstrap(reservation);
           return;
         }
-        const registration = await addBootstrapRoots(rules, body.roots, body.suggestionIds ?? [], suggestions, options.afterCandidateInspectionForTests);
-        const sessionToken = await sessions.commitBootstrap(reservation, registration.rootIds);
+        registration = await addBootstrapRoots(rules, body.roots, body.suggestionIds ?? [], suggestions, options.afterCandidateInspectionForTests);
+        persistenceAttempted = true;
+        sessionToken = await sessions.commitBootstrap(reservation, registration.rootIds);
         if (sessionToken === null) {
           await rollbackRoots(rules, registration.rootIds);
           sessions.abortBootstrap(reservation);
           writeJson(response, 401, unauthorized(id));
           return;
         }
-        writeJson(response, 201, createEnvelope(id, { roots: registration.scans.map((scan) => scan.root) }), {
-          "Set-Cookie": `${SESSION_COOKIE_NAME}=${sessionToken}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=${SESSION_COOKIE_MAX_AGE_SECONDS}`,
-        });
       } catch (error) {
         sessions.abortBootstrap(reservation);
+        if (registration !== undefined) {
+          await rollbackRoots(rules, registration.rootIds);
+          if (stateStore) {
+            const currentSessions = sessions.exportPersistedSessions();
+            const activeSessionIds = new Set(currentSessions.map(({ id: sessionId }) => sessionId));
+            const currentHistory = sync.exportPersistedHistory().filter(({ sessionId }) => activeSessionIds.has(sessionId));
+            // Also repair the on-disk image when rename committed before a later fsync error.
+            const reconciled = { roots: rules.exportRootGrants(), sessions: currentSessions, syncRecords: currentHistory };
+            for (let attempt = 0; attempt < 2; attempt += 1) {
+              try { await stateStore.save(reconciled); break; }
+              catch { /* A second atomic replace repairs a transient post-rename fsync failure. */ }
+            }
+          }
+        }
+        if (persistenceAttempted) {
+          writeJson(response, 503, { code: "STATE_UNAVAILABLE", message: "授权状态暂时无法持久保存，请重试。", requestId: id });
+          return;
+        }
         writeJson(response, 400, error instanceof RuleRepositoryError && error.code === "INVALID_REQUEST"
           && error.message === "该目录与已登记的根目录重复或重叠。"
           ? { code: "INVALID_REQUEST", message: "授权目录重复或相互包含，请选择父目录或子目录中的一个", requestId: id }
           : invalidRuleQuery(id));
+        return;
       }
+      writeJson(response, 201, createEnvelope(id, { roots: registration!.scans.map((scan) => scan.root) }), {
+        "Set-Cookie": `${SESSION_COOKIE_NAME}=${sessionToken!}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=${SESSION_COOKIE_MAX_AGE_SECONDS}`,
+      });
       return;
     }
 

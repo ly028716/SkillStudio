@@ -651,6 +651,41 @@ test("restores authorized browser sessions and roots across connector restarts w
   });
 });
 
+test("rolls back and reconciles a bootstrap when persistence commits then reports failure", async () => {
+  await withRuleRoot(async (root) => {
+    const dataDirectory = await mkdtemp(path.join(tmpdir(), "skillstudio-bootstrap-persist-fail-"));
+    class FailAfterFirstCommitStore extends ConnectorStateStore {
+      private fail = true;
+      override async update(transform: Parameters<ConnectorStateStore["update"]>[0]): Promise<void> {
+        await super.update(transform);
+        if (this.fail) { this.fail = false; throw new Error("injected post-rename fsync failure"); }
+      }
+    }
+    const stateStore = new FailAfterFirstCommitStore(dataDirectory);
+    const rules = new RuleRepository();
+    const connector = createConnectorServer({ port: 0, bootstrapToken: "bootstrap-123", stateStore, rules });
+    await connector.restore();
+    const port = await connector.listen();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const bootstrap = () => fetch(`${baseUrl}/api/bootstrap`, {
+      method: "POST", headers: { Authorization: "Bearer bootstrap-123", "Content-Type": "application/json" },
+      body: JSON.stringify({ roots: [root] }),
+    });
+    try {
+      const failed = await bootstrap();
+      assert.equal(failed.status, 503);
+      assert.deepEqual(rules.listRoots(), []);
+      assert.deepEqual(await stateStore.load(), { roots: [], sessions: [], syncRecords: [] });
+      const retry = await bootstrap();
+      assert.equal(retry.status, 201);
+      assert.equal(rules.listRoots().length, 1);
+    } finally {
+      await connector.close();
+      await rm(dataDirectory, { recursive: true, force: true });
+    }
+  });
+});
+
 test("accepts tool-rule as a read-only rule list filter", async () => {
   await withConnector(async (baseUrl) => {
     const response = await fetch(`${baseUrl}/api/rules?format=tool-rule`, { headers: syncHeaders() });
