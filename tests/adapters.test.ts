@@ -59,3 +59,74 @@ test("test_product_docs_describe_opt_in_host_discovery_without_stale_claude_clai
     assert.doesNotMatch(content, /尚未纳入扫描|尚未进入索引|尚不索引/);
   }
 });
+
+test("test_domestic_adapters_report_evidence_backed_discovery_read_write_and_load_boundaries", () => {
+  const adapters = listToolAdapters();
+  const expected = [
+    {
+      id: "trae",
+      urls: ["https://docs.trae.cn/ide_rules"],
+      paths: [".trae/rules/**/*.md", "~/.trae-cn/user_rules/*.md"],
+      implementation: /最多支持三层|三层以内/,
+    },
+    {
+      id: "workbuddy",
+      urls: [
+        "https://www.codebuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Project",
+        "https://www.codebuddy.cn/docs/cli/codebuddy-dir",
+      ],
+      paths: [".codebuddy/rules/**/*.md", ".codebuddy/skills/**/SKILL.md", "~/.codebuddy"],
+      implementation: /workbuddy-user profile/,
+    },
+    {
+      id: "qoder",
+      urls: ["https://docs.qoder.com/user-guide/rules"],
+      paths: [".qoder/rules/*.md", "AGENTS.md"],
+      implementation: /没有 Qoder 用户目录候选/,
+    },
+    {
+      id: "deepseek-harness",
+      urls: [
+        "https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/skills.md",
+        "https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/context/agent-instructions/README.md",
+      ],
+      paths: [".dsh/skills/**/SKILL.md", ".agents/skills/**/SKILL.md", "~/.dsh/skills/**/SKILL.md"],
+      implementation: /Harness 执行状态仍由运行时发现报告为 unsupported/,
+    },
+  ];
+
+  assert.equal(adapters.some((adapter) => adapter.id === "domestic-tool-pending"), false);
+  for (const item of expected) {
+    const adapter = adapters.find((entry) => entry.id === item.id);
+    assert.ok(adapter, `missing adapter ${item.id}`);
+    assert.equal(adapter.schemaVersion, CONTRACT_SCHEMA_VERSION);
+    assert.equal(adapter.status, "partial");
+    const discovery = adapter.capabilities.find((entry) => entry.key === "discovery");
+    assert.ok(discovery);
+    assert.equal(discovery.status, "supported");
+    for (const url of item.urls) {
+      assert.ok(discovery.evidence.some((entry) => entry.kind === "official_documentation" && entry.url === url), `${item.id} should cite ${url}`);
+    }
+    assert.ok(discovery.evidence.some((entry) => entry.kind === "implementation" && item.implementation.test(entry.claim)), `${item.id} should explain implementation bounds`);
+    const locations = adapter.locations.map((entry) => entry.pattern).join("\n");
+    for (const path of item.paths) assert.ok(locations.includes(path), `${item.id} should report ${path}`);
+    assert.equal(adapter.capabilities.find((entry) => entry.key === "read")?.status, "supported");
+    assert.equal(adapter.capabilities.find((entry) => entry.key === "write")?.status, "supported");
+    assert.match(adapter.capabilities.find((entry) => entry.key === "write")!.summary, /不支持新建.*不可.*同步目标/);
+    assert.equal(adapter.capabilities.find((entry) => entry.key === "loadVerification")?.status, "unsupported");
+    assert.match(adapter.summary, /不验证|不推断|不由本适配器验证|不证明宿主已加载/);
+  }
+});
+
+test("test_domestic_adapter_docs_replace_the_pending_tool_claim_with_bounded_support", async () => {
+  for (const file of ["../README.md", "../docs/development.md"]) {
+    const content = await readFile(new URL(file, import.meta.url), "utf8");
+    for (const tool of ["Trae", "WorkBuddy", "Qoder", "DeepSeek Harness"]) {
+      assert.ok(content.includes(tool), `${file} should document ${tool}`);
+    }
+    assert.match(content, /用户级候选.*显式|候选.*显式.*授权|路径建议不自动授权/);
+    assert.match(content, /不能新建或作为格式转换\/同步目标|不可创建或作为格式转换\/同步目标/);
+    assert.match(content, /DeepSeek Harness.*执行.*不支持|执行发现继续标记为 `unsupported`/);
+    assert.doesNotMatch(content, /国内工具仍待选型|国内工具尚未选型/);
+  }
+});

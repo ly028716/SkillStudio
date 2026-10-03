@@ -137,6 +137,9 @@ test("marks all harnesses not installed when executables and source checkouts ar
   for (const report of reports) {
     assert.equal(fact(report, "installation").status, "not_installed");
   }
+  const deepseek = reports.find((report) => report.kind === "deepseek");
+  assert.ok(deepseek);
+  assert.equal(fact(deepseek, "execution").status, "unsupported");
   assert.deepEqual(port.calls.filter((call) => call.startsWith("version:")), []);
   assert.deepEqual(port.calls.filter((call) => call === "pythonVersion"), []);
 });

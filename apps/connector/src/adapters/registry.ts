@@ -3,6 +3,12 @@ import { CONTRACT_SCHEMA_VERSION, type ToolAdapterCapability, type ToolAdapterRe
 const codexDocs = "https://learn.chatgpt.com/docs/agent-configuration/agents-md";
 const skillDocs = "https://learn.chatgpt.com/docs/build-skills";
 const claudeDirectoryDocs = "https://code.claude.com/docs/en/claude-directory";
+const traeDocs = "https://docs.trae.cn/ide_rules";
+const workbuddyProjectDocs = "https://www.codebuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Project";
+const codebuddyDirectoryDocs = "https://www.codebuddy.cn/docs/cli/codebuddy-dir";
+const qoderRulesDocs = "https://docs.qoder.com/user-guide/rules";
+const deepseekSkillsDocs = "https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/skills.md";
+const deepseekInstructionsDocs = "https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/context/agent-instructions/README.md";
 
 function capability(
   key: ToolAdapterCapability["key"],
@@ -24,6 +30,40 @@ const implementationEvidence: ToolAdapterCapability["evidence"] = [
 const noLoadEvidence: ToolAdapterCapability["evidence"] = [
   { kind: "manual", claim: "SkillStudio 不启动目标工具，也没有验证工具是否加载该文件；保存成功不代表工具已加载。", source: "MVP 执行边界" },
 ];
+
+const nativeRuleWriteEvidence: ToolAdapterCapability["evidence"] = [
+  { kind: "implementation", claim: "已发现的宿主原生 Markdown 规则可在获授权根目录中显式编辑并进行版本冲突保护；该格式不支持创建新文件或作为转换/同步目标。", source: "RuleRepository 与 Connector 写入请求校验" },
+];
+
+function domesticAdapter(options: {
+  id: string;
+  displayName: string;
+  summary: string;
+  supportedFormats: ToolAdapterReport["supportedFormats"];
+  locations: ToolAdapterReport["locations"];
+  docs: ToolAdapterCapability["evidence"];
+  implementationClaim: string;
+}): ToolAdapterReport {
+  const discoveryEvidence: ToolAdapterCapability["evidence"] = [
+    ...options.docs,
+    { kind: "implementation", claim: options.implementationClaim, source: "root-suggestions.ts、formats.ts 与 RuleRepository" },
+  ];
+  return {
+    schemaVersion: CONTRACT_SCHEMA_VERSION,
+    id: options.id,
+    displayName: options.displayName,
+    summary: `${options.summary} 本报告不证明宿主已加载。`,
+    status: "partial",
+    supportedFormats: options.supportedFormats,
+    locations: options.locations,
+    capabilities: [
+      capability("discovery", "supported", "按已登记根类型仅发现官方文档及实现明确覆盖的规则路径；用户级路径需先在配对时显式选择并授权。发现不代表宿主已加载。", discoveryEvidence),
+      capability("read", "supported", "可读取授权范围内已发现的 Markdown 原文。", implementationEvidence),
+      capability("write", "supported", "可显式编辑已发现的宿主原生 Markdown 规则并执行版本冲突保护；不支持新建此类规则，也不可作为转换或同步目标。", nativeRuleWriteEvidence),
+      capability("loadVerification", "unsupported", "SkillStudio 不启动该宿主，也无法确认某个会话是否加载了规则。", noLoadEvidence),
+    ],
+  };
+}
 
 /**
  * Static, source-backed descriptions of known rule conventions. These reports
@@ -120,22 +160,66 @@ export function listToolAdapters(): ToolAdapterReport[] {
         capability("loadVerification", "unsupported", "当前不会启动 Codex，也不验证其当前会话加载的指令链或 Skills。", noLoadEvidence),
       ],
     },
-    {
-      schemaVersion: CONTRACT_SCHEMA_VERSION,
-      id: "domestic-tool-pending",
-      displayName: "国内工具 / CLI（待选型）",
-      summary: "尚未指定或本地验证具体工具，因此不声明发现、读写或加载支持。",
-      status: "unknown",
-      supportedFormats: [],
+    domesticAdapter({
+      id: "trae",
+      displayName: "Trae",
+      summary: "发现授权项目中的 Trae rules 和兼容指令文件；可在授权的 Trae 用户规则目录中发现 Markdown。",
+      supportedFormats: ["tool-rule", "agents", "claude"],
       locations: [
-        { scope: "not_configured", pattern: "未配置", purpose: "需确定具体工具、版本及本机发现位置后再评估" },
+        { scope: "repository", pattern: ".trae/rules/**/*.md（最多三层子目录）", purpose: "项目级 Trae 规则" },
+        { scope: "user", pattern: "~/.trae-cn/user_rules/*.md", purpose: "候选目录显式授权后发现的用户规则" },
+        { scope: "repository", pattern: "AGENTS.md、CLAUDE.md", purpose: "Trae 文档说明支持的兼容项目指令文件" },
       ],
-      capabilities: [
-        capability("discovery", "unknown", "尚无具体目标工具及本地发现证据。", [{ kind: "manual", claim: "请先指定希望支持的国内工具或 CLI。", source: "MVP 待验证项" }]),
-        capability("read", "unknown", "尚未验证配置文件格式或读取边界。", []),
-        capability("write", "unknown", "尚未验证文件格式、目标位置与安全写入约定。", []),
-        capability("loadVerification", "unknown", "尚未确定可复现的加载验证方法。", []),
+      docs: [
+        documentation("项目规则位于 .trae/rules，用户级规则位于 ~/.trae-cn/user_rules；项目 rules 子目录最多三层。", "TRAE 规则文档", traeDocs),
       ],
-    },
+      implementationClaim: "项目 profile 发现 .trae/rules 下三层以内的 Markdown 及兼容的标准指令文件；trae-user profile 仅发现获授权根下直接子级 Markdown。候选查询只检查目录可用性，不枚举内容或自动授权。",
+    }),
+    domesticAdapter({
+      id: "workbuddy",
+      displayName: "WorkBuddy",
+      summary: "按 WorkBuddy / CodeBuddy 文档约定发现项目规则、Skills 与 CODEBUDDY.md，并支持显式授权的用户配置目录。",
+      supportedFormats: ["tool-rule", "agents", "skill"],
+      locations: [
+        { scope: "repository", pattern: ".codebuddy/rules/**/*.md、.codebuddy/skills/**/SKILL.md", purpose: "项目级规则与 Skills" },
+        { scope: "repository", pattern: ".codebuddy/CODEBUDDY.md、CODEBUDDY.md、AGENTS.md", purpose: "项目指令文件" },
+        { scope: "user", pattern: "~/.codebuddy/CODEBUDDY.md、AGENTS.md、rules/**/*.md、skills/**/SKILL.md", purpose: "候选目录显式授权后的用户级规则、Skills 与说明" },
+      ],
+      docs: [
+        documentation("WorkBuddy 项目配置包含 .codebuddy/rules、.codebuddy/skills 与 CODEBUDDY.md。", "WorkBuddy 项目文档", workbuddyProjectDocs),
+        documentation("CodeBuddy 配置目录说明项目和用户级 .codebuddy 目录及其规则、Skills 等文件约定。", "CodeBuddy .codebuddy 目录文档", codebuddyDirectoryDocs),
+      ],
+      implementationClaim: "project profile 发现 .codebuddy/rules 下 Markdown、.codebuddy/skills/**/SKILL.md 和项目指令文件；workbuddy-user profile 只发现文档列出的根级 CODEBUDDY.md、rules 下 Markdown 与 skills/**/SKILL.md。用户根须显式授权。",
+    }),
+    domesticAdapter({
+      id: "qoder",
+      displayName: "Qoder",
+      summary: "发现授权项目 .qoder/rules 下的直接 Markdown 文件，以及兼容的 AGENTS.md；不推断用户级规则目录。",
+      supportedFormats: ["tool-rule", "agents"],
+      locations: [
+        { scope: "repository", pattern: ".qoder/rules/*.md", purpose: "项目级 Qoder 自定义规则（仅直接子文件）" },
+        { scope: "repository", pattern: "AGENTS.md", purpose: "Qoder 文档说明支持的项目指令文件" },
+        { scope: "not_configured", pattern: "未声明用户级规则路径", purpose: "当前官方证据与实现未定义可扫描的用户级 Qoder 规则根" },
+      ],
+      docs: [
+        documentation("Qoder 项目规则位于 .qoder/rules，并兼容 AGENTS.md 项目指令文件。", "Qoder Rules 文档", qoderRulesDocs),
+      ],
+      implementationClaim: "project profile 仅发现 .qoder/rules 直接子目录中的 Markdown 与授权项目根范围内的标准 AGENTS.md；没有 Qoder 用户目录候选。",
+    }),
+    domesticAdapter({
+      id: "deepseek-harness",
+      displayName: "DeepSeek Harness",
+      summary: "静态发现项目及显式授权用户目录中的 Skills 与 AGENTS.md；DeepSeek Harness 的安装、执行和规则加载均不由本适配器验证。",
+      supportedFormats: ["agents", "skill"],
+      locations: [
+        { scope: "repository", pattern: ".dsh/skills/**/SKILL.md、.agents/skills/**/SKILL.md、AGENTS.md", purpose: "项目级 DeepSeek Harness Skills 与指令" },
+        { scope: "user", pattern: "~/.dsh/skills/**/SKILL.md、AGENTS.md", purpose: "候选目录显式授权后的用户级 Skills 与指令" },
+      ],
+      docs: [
+        documentation("DeepSeek Harness Skills 文档列出项目 .dsh/skills、.agents/skills 和用户级 skills 根。", "DeepSeek Harness Skills 子系统", deepseekSkillsDocs),
+        documentation("Agent instructions 文档说明 $DSH_HOME/AGENTS.md，默认用户目录为 ~/.dsh。", "DeepSeek Harness Agent Instructions", deepseekInstructionsDocs),
+      ],
+      implementationClaim: "project profile 发现 .dsh/skills/**/SKILL.md、.agents/skills/**/SKILL.md 及标准 AGENTS.md；deepseek-harness-user profile 仅发现已授权根级 AGENTS.md 与 skills/**/SKILL.md。Harness 执行状态仍由运行时发现报告为 unsupported。",
+    }),
   ];
 }
