@@ -21,7 +21,7 @@ export function ruleStatusLabel(status: RuleSummary["toolStatus"]): string {
   switch (status) { case "known_path": return "已知工具路径"; case "generic": return "通用规则文件"; case "unknown": return "工具归属待确认"; }
 }
 
-/** Bootstrap stores the Bearer token only inside the supplied session-client closure. */
+/** Bootstrap uses the one-time token once; the Connector keeps the session in an HttpOnly cookie. */
 export async function pairAndLoadRules(api: ConnectorSessionClient, bootstrapToken: string, roots: string[], suggestionIds?: RootSuggestionId[]): Promise<RuleSummary[]> {
   await api.bootstrap(bootstrapToken, roots, suggestionIds);
   return api.getRules();
@@ -65,8 +65,9 @@ export function suggestionHostLabel(host: string, suggestionId?: string): string
   }
 }
 
-/** The App retains this client while navigating away, so its in-memory session can be reused. */
-export function restorePairedRules(api: ConnectorSessionClient): Promise<RuleSummary[]> {
+/** Restore cookie-backed authorization before loading rules after an app or browser restart. */
+export async function restorePairedRules(api: ConnectorSessionClient): Promise<RuleSummary[]> {
+  await api.restoreSession();
   return api.getRules();
 }
 
@@ -315,7 +316,7 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
     {rules === null && restoringSession && <div className="state-panel loading"><span className="pulse" aria-hidden="true" /><div><p className="eyebrow">SESSION</p><h2>正在恢复已配对会话</h2><p>若会话仍有效，将直接恢复规则索引。</p></div></div>}
     {rules === null && !restoringSession && <section className="pairing-panel" aria-labelledby="pairing-title">
       <p className="eyebrow">SESSION PAIRING</p><h2 id="pairing-title">配对本次规则会话</h2>
-      <p>输入一次性 bootstrap token，选择常见规则目录或手动输入本地根目录。授权令牌仅保留在页面内存中，刷新页面后需重新配对。</p>
+      <p>输入一次性 bootstrap token，选择常见规则目录或手动输入本地根目录。连接器使用本机 HttpOnly 会话 Cookie 保存授权，刷新页面或重启浏览器后会尝试恢复。</p>
       <label>Bootstrap token<input type="password" autoComplete="off" value={bootstrapToken} disabled={pairing || checkingSuggestions}
         onChange={(event) => { setBootstrapToken(event.target.value); setSuggestions([]); setSelectedSuggestionIds([]); setSuggestionError(""); setPairingError(""); }} /></label>
       <button className="pair-button" type="button" disabled={pairing || checkingSuggestions || bootstrapToken.trim() === ""} onClick={() => void checkSuggestions()}>{checkingSuggestions ? "正在检查…" : "检查常见规则目录"}</button>

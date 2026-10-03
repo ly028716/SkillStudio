@@ -41,6 +41,18 @@ const rules: RuleSummary[] = [
   },
 ];
 
+function cookieAwareFetch(fetchImpl: typeof fetch): typeof fetch {
+  let cookie = "";
+  return async (input, init) => {
+    const headers = new Headers(init?.headers);
+    if (cookie) headers.set("Cookie", cookie);
+    const response = await fetchImpl(input, { ...init, headers });
+    const setCookie = response.headers.get("set-cookie");
+    if (setCookie) cookie = setCookie.split(";", 1)[0]!;
+    return response;
+  };
+}
+
 const rootSuggestions = [
   { schemaVersion: "2026-09-10", id: "claude-config", host: "claude-code", path: "/home/.claude", purpose: "Claude rules", available: true },
   { schemaVersion: "2026-09-10", id: "codex-config", host: "codex", path: "/home/.codex", purpose: "Codex instructions", available: true },
@@ -110,7 +122,7 @@ test("ruleStatusLabel describes known paths without claiming a rule is loaded", 
   assert.equal(label("unknown"), "工具归属待确认");
 });
 
-test("pairAndLoadRules bootstraps the in-memory Bearer session before loading rules", async () => {
+test("pairAndLoadRules bootstraps a cookie session before loading rules", async () => {
   const pairAndLoadRules = (library as Record<string, unknown>).pairAndLoadRules;
   assert.equal(typeof pairAndLoadRules, "function", "expected paired rule loading helper to be exported");
   const root = await mkdtemp(path.join(tmpdir(), "skillstudio-rules-page-"));
@@ -118,7 +130,7 @@ test("pairAndLoadRules bootstraps the in-memory Bearer session before loading ru
   const connector = createConnectorServer({ port: 0, bootstrapToken: "pair-token" });
   const port = await connector.listen();
   try {
-    const api = createConnectorSessionClient(fetch, `http://127.0.0.1:${port}`);
+    const api = createConnectorSessionClient(cookieAwareFetch(fetch), `http://127.0.0.1:${port}`);
     const listed = await (pairAndLoadRules as (client: ConnectorSessionClient, token: string, roots: string[]) => Promise<RuleSummary[]>)(api, "pair-token", [root]);
     assert.equal(listed.length, 1);
     assert.equal(listed[0]?.fileName, "AGENTS.md");
@@ -128,23 +140,41 @@ test("pairAndLoadRules bootstraps the in-memory Bearer session before loading ru
   }
 });
 
-test("restores paired rules when navigating back to the rules library with the retained App session", async () => {
+test("restores paired rules and sync history into a fresh client through the session cookie", async () => {
   const restorePairedRules = (library as Record<string, unknown>).restorePairedRules;
-  assert.equal(typeof restorePairedRules, "function", "expected retained-session restore helper to be exported");
+  assert.equal(typeof restorePairedRules, "function", "expected cookie-backed session restore helper to be exported");
   const root = await mkdtemp(path.join(tmpdir(), "skillstudio-rules-return-"));
   await writeFile(path.join(root, "CLAUDE.md"), "# Return to rules\n", "utf8");
   const connector = createConnectorServer({ port: 0, bootstrapToken: "return-token" });
   const port = await connector.listen();
   try {
-    const appRetainedApi = createConnectorSessionClient(fetch, `http://127.0.0.1:${port}`);
-    await appRetainedApi.bootstrap("return-token", [root]);
-    const restored = await (restorePairedRules as (client: ConnectorSessionClient) => Promise<RuleSummary[]>)(appRetainedApi);
+    const fetcher = cookieAwareFetch(fetch);
+    const pairedApi = createConnectorSessionClient(fetcher, `http://127.0.0.1:${port}`);
+    await pairedApi.bootstrap("return-token", [root]);
+    const refreshedApi = createConnectorSessionClient(fetcher, `http://127.0.0.1:${port}`);
+    const restored = await (restorePairedRules as (client: ConnectorSessionClient) => Promise<RuleSummary[]>)(refreshedApi);
     assert.equal(restored.length, 1);
     assert.equal(restored[0]?.fileName, "CLAUDE.md");
+    assert.ok(refreshedApi.getRoots().length > 0);
+    const preview = await refreshedApi.createSyncPreview({ sourceRuleId: restored[0]!.id, sourceVersion: restored[0]!.contentVersion,
+      targetRootId: refreshedApi.getRoots()[0]!.id, targetDirectory: "history-check", targetFormat: "agents" });
+    const saved = await refreshedApi.confirmSync(preview.previewId);
+    const afterRefresh = createConnectorSessionClient(fetcher, `http://127.0.0.1:${port}`);
+    await afterRefresh.restoreSession();
+    assert.deepEqual(await afterRefresh.getSyncRecords(), [saved]);
   } finally {
     await connector.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("restorePairedRules restores the session before requesting rules", async () => {
+  const restorePairedRules = (library as Record<string, unknown>).restorePairedRules as (client: ConnectorSessionClient) => Promise<RuleSummary[]>;
+  const calls: string[] = [];
+  const api = { restoreSession: async () => { calls.push("session"); return []; },
+    getRules: async () => { calls.push("rules"); return rules; } } as unknown as ConnectorSessionClient;
+  assert.deepEqual(await restorePairedRules(api), rules);
+  assert.deepEqual(calls, ["session", "rules"]);
 });
 
 test("loadRuleDetail returns an explicit error state when detail retrieval fails", async () => {

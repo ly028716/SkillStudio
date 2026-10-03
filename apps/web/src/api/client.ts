@@ -314,12 +314,12 @@ export interface GetRulesOptions {
   format?: RuleFormat;
 }
 
-async function getRuleData<T>(fetchImpl: typeof fetch, baseUrl: string, path: string, validator: (value: unknown) => value is T, sessionToken?: string): Promise<T> {
+async function getRuleData<T>(fetchImpl: typeof fetch, baseUrl: string, path: string, validator: (value: unknown) => value is T): Promise<T> {
   try {
     const response = await fetchImpl(`${resolveConnectorBaseUrl(baseUrl)}${path}`, {
+      credentials: "same-origin",
       headers: {
         Accept: "application/json",
-        ...(sessionToken === undefined ? {} : { Authorization: `Bearer ${sessionToken}` }),
       },
     });
     if (!response.ok) throw new ConnectorUnavailableError();
@@ -347,6 +347,7 @@ export function getRule(fetchImpl: typeof fetch, baseUrl: string, id: string): P
 export interface ConnectorSessionClient {
   getRootSuggestions(bootstrapToken: string): Promise<RuleRootSuggestion[]>;
   bootstrap(bootstrapToken: string, roots: string[], suggestionIds?: RootSuggestionId[]): Promise<RuleRoot[]>;
+  restoreSession(): Promise<RuleRoot[]>;
   getRoots(): RuleRoot[];
   getRules(options?: GetRulesOptions): Promise<RuleSummary[]>;
   getRule(id: string): Promise<RuleDetail>;
@@ -365,17 +366,16 @@ function rulePath(options: GetRulesOptions = {}): string {
 }
 
 export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: string): ConnectorSessionClient {
-  let sessionToken: string | undefined;
   let authorizedRoots: RuleRoot[] = [];
 
   async function writeRule<T>(path: string, method: "POST" | "PUT", body: unknown): Promise<T> {
     try {
       const response = await fetchImpl(`${resolveConnectorBaseUrl(baseUrl)}${path}`, {
         method,
+        credentials: "same-origin",
         headers: {
           Accept: "application/json",
           "Content-Type": "application/json",
-          ...(sessionToken === undefined ? {} : { Authorization: `Bearer ${sessionToken}` }),
         },
         body: JSON.stringify(body),
       });
@@ -398,8 +398,9 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
     try {
       const response = await fetchImpl(`${resolveConnectorBaseUrl(baseUrl)}${path}`, {
         ...(body === undefined ? {} : { method: "POST" }),
+        credentials: "same-origin",
         headers: { Accept: "application/json", ...(body === undefined ? {} : { "Content-Type": "application/json" }),
-          ...(sessionToken === undefined ? {} : { Authorization: `Bearer ${sessionToken}` }) },
+        },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
       const payload: unknown = await response.json();
@@ -419,6 +420,7 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
       try {
         const response = await fetchImpl(`${resolveConnectorBaseUrl(baseUrl)}/api/root-suggestions`, {
           method: "POST",
+          credentials: "same-origin",
           headers: { Accept: "application/json", Authorization: `Bearer ${bootstrapToken}` },
         });
         if (!response.ok) throw new ConnectorUnavailableError();
@@ -437,6 +439,7 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
       try {
         const response = await fetchImpl(`${resolveConnectorBaseUrl(baseUrl)}/api/bootstrap`, {
           method: "POST",
+          credentials: "same-origin",
           headers: {
             Accept: "application/json",
             Authorization: `Bearer ${bootstrapToken}`,
@@ -449,10 +452,9 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
           throw new PairingRequestError(envelope.code, envelope.message);
         }
         if (!response.ok) throw new ConnectorUnavailableError();
-        if (!isEnvelope(envelope) || !isRecord(envelope.data) || typeof envelope.data.sessionToken !== "string" || !Array.isArray(envelope.data.roots) || !envelope.data.roots.every(isRuleRoot)) {
+        if (!isEnvelope(envelope) || !isRecord(envelope.data) || !Array.isArray(envelope.data.roots) || !envelope.data.roots.every(isRuleRoot)) {
           throw new ConnectorUnavailableError();
         }
-        sessionToken = envelope.data.sessionToken;
         authorizedRoots = envelope.data.roots;
         return [...authorizedRoots];
       } catch (error) {
@@ -463,11 +465,18 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
     getRoots() {
       return authorizedRoots.map((root) => ({ ...root }));
     },
+    async restoreSession() {
+      const session = await getRuleData(fetchImpl, baseUrl, "/api/session", (value): value is { roots: RuleRoot[] } =>
+        isRecord(value) && Array.isArray(value.roots) && value.roots.every(isRuleRoot),
+      );
+      authorizedRoots = session.roots;
+      return [...authorizedRoots];
+    },
     getRules(options = {}) {
-      return getRuleData(fetchImpl, baseUrl, rulePath(options), (value): value is RuleSummary[] => Array.isArray(value) && value.every(isRuleSummary), sessionToken);
+      return getRuleData(fetchImpl, baseUrl, rulePath(options), (value): value is RuleSummary[] => Array.isArray(value) && value.every(isRuleSummary));
     },
     getRule(id) {
-      return getRuleData(fetchImpl, baseUrl, `/api/rules/${encodeURIComponent(id)}`, isRuleDetail, sessionToken);
+      return getRuleData(fetchImpl, baseUrl, `/api/rules/${encodeURIComponent(id)}`, isRuleDetail);
     },
     createRule(request) {
       return writeRule<RuleDetail>("/api/rules", "POST", request);

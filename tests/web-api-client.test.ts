@@ -14,6 +14,18 @@ import { createConnectorServer } from "../apps/connector/src/http/server.js";
 
 const checkedAt = "2026-09-10T12:00:00.000Z";
 
+function cookieAwareFetch(fetchImpl: typeof fetch): typeof fetch {
+  let cookie = "";
+  return async (input, init) => {
+    const headers = new Headers(init?.headers);
+    if (cookie) headers.set("Cookie", cookie);
+    const response = await fetchImpl(input, { ...init, headers });
+    const setCookie = response.headers.get("set-cookie");
+    if (setCookie) cookie = setCookie.split(";", 1)[0]!;
+    return response;
+  };
+}
+
 test("test_root_suggestions_send_bootstrap_token_and_validate_response", async () => {
   const suggestion = { schemaVersion: "2026-09-10", id: "claude-config", host: "claude-code", path: "/home/.claude", purpose: "Claude rules", available: true };
   let payload: unknown = [suggestion];
@@ -41,7 +53,7 @@ test("test_root_suggestions_send_bootstrap_token_and_validate_response", async (
 test("test_bootstrap_sends_selected_suggestion_ids", async () => {
   const api = client.createConnectorSessionClient(async (_url, init) => {
     assert.deepEqual(JSON.parse(String(init?.body)), { roots: ["/project"], suggestionIds: ["claude-config", "agent-skills"] });
-    return Response.json({ schemaVersion: "2026-09-10", requestId: "bootstrap", data: { sessionToken: "session", roots: [] } });
+    return Response.json({ schemaVersion: "2026-09-10", requestId: "bootstrap", data: { roots: [] } });
   }, "");
   await api.bootstrap("token", ["/project"], ["claude-config", "agent-skills"]);
 });
@@ -248,7 +260,7 @@ test("returns rule summaries and encodes optional filters", async () => {
   assert.deepEqual(result, rules);
   assert.deepEqual(request, {
     url: "http://127.0.0.1:4317/api/rules?q=review+plan&format=agents",
-    init: { headers: { Accept: "application/json" } },
+    init: { credentials: "same-origin", headers: { Accept: "application/json" } },
   });
 });
 
@@ -304,7 +316,7 @@ test("rejects unknown rule enums, malformed envelopes, and unauthorized rules re
   );
 });
 
-test("bootstraps the web API client, retains its Bearer session only in memory, and reads the authorized root", async () => {
+test("bootstraps without retaining a session token and reads the authorized root using its cookie", async () => {
   const create = (client as Record<string, unknown>).createConnectorSessionClient;
   assert.equal(typeof create, "function", "expected a session-aware Connector client factory");
 
@@ -316,7 +328,7 @@ test("bootstraps the web API client, retains its Bearer session only in memory, 
     const api = (create as (fetcher: typeof fetch, baseUrl: string) => {
       bootstrap(bootstrapToken: string, roots: string[]): Promise<unknown>;
       getRules(): Promise<RuleSummary[]>;
-    })(fetch, `http://127.0.0.1:${port}`);
+    })(cookieAwareFetch(fetch), `http://127.0.0.1:${port}`);
 
     await assert.rejects(api.getRules(), assertUnavailable);
     await api.bootstrap("bootstrap-123", [root]);
@@ -353,14 +365,16 @@ test("labels native host rule formats in the adapter summary", () => {
   assert.equal(adaptersPage.adapterFormatLabel("tool-rule"), "宿主原生规则 Markdown");
 });
 
-test("sync client sends paired Bearer requests and confirms with previewId only", async () => {
+test("sync client sends paired requests with same-origin credentials and confirms with previewId only", async () => {
   const requests: { url: string; init: RequestInit | undefined }[] = [];
-  const responses = [{ sessionToken: "session-secret", roots: [{ schemaVersion: "2026-09-10", id: "root-123", path: "C:\\rules" }] }, syncPreview, syncRecord, [syncRecord]];
+  const responses = [{ roots: [{ schemaVersion: "2026-09-10", id: "root-123", path: "C:\\rules" }] }, syncPreview, syncRecord, [syncRecord]];
   const api = client.createConnectorSessionClient(async (input, init) => {
     requests.push({ url: String(input), init });
     return response({ schemaVersion: "2026-09-10", requestId: "request-123", data: responses.shift() });
   }, "http://127.0.0.1:4317");
   await api.bootstrap("bootstrap-token", ["C:\\rules"]);
+  assert.equal(requests[0]?.init?.credentials, "same-origin");
+  assert.equal(new Headers(requests[0]?.init?.headers).get("Authorization"), "Bearer bootstrap-token");
   assert.deepEqual(await api.createSyncPreview(syncRequest), syncPreview);
   assert.deepEqual(await api.confirmSync(syncPreview.previewId), syncRecord);
   assert.deepEqual(await api.getSyncRecords(), [syncRecord]);
@@ -369,7 +383,32 @@ test("sync client sends paired Bearer requests and confirms with previewId only"
   assert.equal(requests[3]?.url, "http://127.0.0.1:4317/api/sync/records");
   assert.deepEqual(JSON.parse(String(requests[1]?.init?.body)), syncRequest);
   assert.deepEqual(JSON.parse(String(requests[2]?.init?.body)), { previewId: "preview-123" });
-  for (const request of requests.slice(1)) assert.equal((request.init?.headers as Record<string, string>).Authorization, "Bearer session-secret");
+  for (const request of requests.slice(1)) {
+    assert.equal(request.init?.credentials, "same-origin");
+    assert.equal(new Headers(request.init?.headers).has("Authorization"), false);
+  }
+});
+
+test("restores the active session roots from the cookie without a browser-held token", async () => {
+  const requests: { url: string; init: RequestInit | undefined }[] = [];
+  const roots = [{ schemaVersion: "2026-09-10", id: "root-123", path: "C:\\rules" }];
+  const api = client.createConnectorSessionClient(async (input, init) => {
+    requests.push({ url: String(input), init });
+    return response({ schemaVersion: "2026-09-10", requestId: "session", data: { roots } });
+  }, "http://127.0.0.1:4317");
+  assert.deepEqual(await api.restoreSession(), roots);
+  assert.deepEqual(api.getRoots(), roots);
+  assert.equal(requests[0]?.url, "http://127.0.0.1:4317/api/session");
+  assert.equal(requests[0]?.init?.credentials, "same-origin");
+  assert.equal(new Headers(requests[0]?.init?.headers).has("Authorization"), false);
+});
+
+test("restoreSession rejects an unauthorized or malformed session response", async () => {
+  const unauthorized = client.createConnectorSessionClient(async () => response({ code: "UNAUTHORIZED", message: "No session" }, false), "");
+  await assert.rejects(unauthorized.restoreSession(), client.ConnectorUnavailableError);
+  const malformed = client.createConnectorSessionClient(async () => response({ schemaVersion: "2026-09-10", requestId: "session", data: { roots: [{ id: 42 }] } }), "");
+  await assert.rejects(malformed.restoreSession(), client.ConnectorUnavailableError);
+  assert.deepEqual(malformed.getRoots(), []);
 });
 
 test("sync client rejects malformed responses and preserves distinct service errors", async () => {
