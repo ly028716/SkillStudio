@@ -177,8 +177,8 @@ export function listToolAdapters(): ToolAdapterReport[] {
     }),
     domesticAdapter({
       id: "workbuddy",
-      displayName: "WorkBuddy",
-      summary: "按 WorkBuddy / CodeBuddy 文档约定发现项目规则、Skills 与 CODEBUDDY.md，并支持显式授权的用户配置目录。",
+      displayName: "WorkBuddy（兼容 CodeBuddy Code 配置）",
+      summary: "WorkBuddy 项目配置与 CodeBuddy Code 兼容；按其配置约定发现项目规则、Skills 与 CODEBUDDY.md，并支持显式授权的用户配置目录。",
       supportedFormats: ["tool-rule", "agents", "skill"],
       locations: [
         { scope: "repository", pattern: ".codebuddy/rules/**/*.md、.codebuddy/skills/**/SKILL.md", purpose: "项目级规则与 Skills" },
@@ -186,8 +186,8 @@ export function listToolAdapters(): ToolAdapterReport[] {
         { scope: "user", pattern: "~/.codebuddy/CODEBUDDY.md、AGENTS.md、rules/**/*.md、skills/**/SKILL.md", purpose: "候选目录显式授权后的用户级规则、Skills 与说明" },
       ],
       docs: [
-        documentation("WorkBuddy 项目配置包含 .codebuddy/rules、.codebuddy/skills 与 CODEBUDDY.md。", "WorkBuddy 项目文档", workbuddyProjectDocs),
-        documentation("CodeBuddy 配置目录说明项目和用户级 .codebuddy 目录及其规则、Skills 等文件约定。", "CodeBuddy .codebuddy 目录文档", codebuddyDirectoryDocs),
+        documentation("WorkBuddy 项目 .codebuddy 配置的行为与 CodeBuddy Code 一致；WorkBuddy 项目文档也明确说明兼容用户级 ~/.codebuddy。", "WorkBuddy 项目文档", workbuddyProjectDocs),
+        documentation("CodeBuddy Code 配置目录文档给出 .codebuddy/rules、.codebuddy/skills、CODEBUDDY.md 以及用户级配置的具体文件约定。", "CodeBuddy Code .codebuddy 目录文档", codebuddyDirectoryDocs),
       ],
       implementationClaim: "project profile 发现 .codebuddy/rules 下 Markdown、.codebuddy/skills/**/SKILL.md 和项目指令文件；workbuddy-user profile 只发现文档列出的根级 CODEBUDDY.md、rules 下 Markdown 与 skills/**/SKILL.md。用户根须显式授权。",
     }),

@@ -108,6 +108,9 @@ test("test_domestic_adapters_report_evidence_backed_discovery_read_write_and_loa
       assert.ok(discovery.evidence.some((entry) => entry.kind === "official_documentation" && entry.url === url), `${item.id} should cite ${url}`);
     }
     assert.ok(discovery.evidence.some((entry) => entry.kind === "implementation" && item.implementation.test(entry.claim)), `${item.id} should explain implementation bounds`);
+    if (item.id === "workbuddy") {
+      assert.ok(discovery.evidence.some((entry) => entry.kind === "official_documentation" && entry.url === "https://www.codebuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Project" && /WorkBuddy.*CodeBuddy Code 一致/.test(entry.claim)), "WorkBuddy evidence should establish its CodeBuddy Code compatibility from the WorkBuddy source");
+    }
     const locations = adapter.locations.map((entry) => entry.pattern).join("\n");
     for (const path of item.paths) assert.ok(locations.includes(path), `${item.id} should report ${path}`);
     assert.equal(adapter.capabilities.find((entry) => entry.key === "read")?.status, "supported");
