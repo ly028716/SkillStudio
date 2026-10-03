@@ -16,6 +16,9 @@ export function resolveRootSuggestionPaths(
     { id: "claude-config", host: "claude-code", path: claudePath, purpose: "Claude Code user rules, rules, and skills" },
     { id: "codex-config", host: "codex", path: path.join(homeDirectory, ".codex"), purpose: "Codex user AGENTS.md rules" },
     { id: "agent-skills", host: "codex", path: path.join(homeDirectory, ".agents"), purpose: "Codex-discovered agent skills" },
+    { id: "trae-user-rules", host: "trae", path: path.join(homeDirectory, ".trae-cn", "user_rules"), purpose: "Trae user rules" },
+    { id: "workbuddy-config", host: "workbuddy", path: path.join(homeDirectory, ".codebuddy"), purpose: "WorkBuddy user rules, skills, and instructions" },
+    { id: "deepseek-harness-config", host: "deepseek-harness", path: path.join(homeDirectory, ".dsh"), purpose: "DeepSeek Harness user AGENTS.md rules and skills" },
   ];
 }
 

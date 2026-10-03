@@ -3,7 +3,7 @@ export const CONTRACT_SCHEMA_VERSION = "2026-09-10" as const;
 export type HarnessKind = "codex" | "hermes" | "deepseek";
 
 /** The supported on-disk rule document formats for the current MVP foundation. */
-export type RuleFormat = "skill" | "claude" | "agents";
+export type RuleFormat = "skill" | "claude" | "agents" | "tool-rule";
 
 /** How confidently the owning tool associates this document with a known path. */
 export type RuleToolStatus = "known_path" | "generic" | "unknown";
@@ -11,12 +11,12 @@ export type RuleToolStatus = "known_path" | "generic" | "unknown";
 export type ToolAdapterCapabilityStatus = "supported" | "partial" | "unknown" | "unsupported";
 export type ToolAdapterCapabilityKey = "discovery" | "read" | "write" | "loadVerification";
 
-export type RootSuggestionId = "claude-config" | "codex-config" | "agent-skills";
+export type RootSuggestionId = "claude-config" | "codex-config" | "agent-skills" | "trae-user-rules" | "workbuddy-config" | "deepseek-harness-config";
 
 export interface RuleRootSuggestion {
   schemaVersion: typeof CONTRACT_SCHEMA_VERSION;
   id: RootSuggestionId;
-  host: "claude-code" | "codex";
+  host: "claude-code" | "codex" | "trae" | "workbuddy" | "deepseek-harness";
   path: string;
   purpose: string;
   available: boolean;

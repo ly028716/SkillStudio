@@ -85,6 +85,77 @@ test("test_scans_only_paths_allowed_by_each_root_profile", async (t) => {
   }
 });
 
+test("scans domestic tool project and user profiles only at their documented paths", async (t) => {
+  const project = await temporaryRoot(t);
+  const files = [
+    ".trae/rules/direct.md",
+    ".trae/rules/a/b/c/depth-three.md",
+    ".trae/rules/a/b/c/d/too-deep.md",
+    ".trae/elsewhere/outside.md",
+    ".codebuddy/rules/security.md",
+    ".codebuddy/rules/team/security.md",
+    ".codebuddy/skills/team/SKILL.md",
+    ".codebuddy/CODEBUDDY.md",
+    ".codebuddy/CODEBUDDY.local.md",
+    "CODEBUDDY.md",
+    "CODEBUDDY.local.md",
+    ".qoder/rules/one.md",
+    ".qoder/rules/nested/two.md",
+    ".dsh/skills/team/SKILL.md",
+    "AGENTS.md",
+  ];
+  for (const file of files) await write(project, file, "# Rule\n");
+  const visitedDirectories: string[] = [];
+  const projectRules = await new RuleRepository({ beforeReadDirectoryForTests: (directory) => { visitedDirectories.push(directory); } }).addRoot(project);
+  assert.deepEqual(projectRules.rules.map((rule) => rule.relativePath).sort(), [
+    ".codebuddy/CODEBUDDY.md", ".codebuddy/rules/security.md", ".codebuddy/rules/team/security.md",
+    ".codebuddy/skills/team/SKILL.md", ".dsh/skills/team/SKILL.md", ".qoder/rules/one.md",
+    ".trae/rules/a/b/c/depth-three.md", ".trae/rules/direct.md", "AGENTS.md", "CODEBUDDY.md",
+  ].sort());
+  assert.ok(projectRules.rules.filter((rule) => rule.relativePath.includes(".trae/") || rule.relativePath.includes(".codebuddy/rules/")
+    || rule.relativePath.includes(".qoder/") || rule.relativePath.includes("CODEBUDDY")).every((rule) => rule.format === "tool-rule"));
+  assert.ok(!visitedDirectories.some((directory) => directory.endsWith(path.join(".trae", "rules", "a", "b", "c", "d"))));
+
+  const profileFixtures = {
+    "trae-user": {
+      expected: ["AGENTS.md", "direct.md"],
+      paths: ["direct.md", "nested/not-direct.md", "AGENTS.md"],
+    },
+    "workbuddy-user": {
+      expected: ["CODEBUDDY.md", "rules/team/security.md", "skills/team/SKILL.md", "AGENTS.md"],
+      paths: ["CODEBUDDY.md", "CODEBUDDY.local.md", "rules/team/security.md", "outside.md", "skills/team/SKILL.md", "AGENTS.md", "nested/AGENTS.md"],
+    },
+    "deepseek-harness-user": {
+      expected: ["AGENTS.md", "skills/team/SKILL.md"],
+      paths: ["AGENTS.md", "skills/team/SKILL.md", "CODEBUDDY.md", "other/SKILL.md", "nested/AGENTS.md"],
+    },
+  } as const;
+  for (const [profile, fixture] of Object.entries(profileFixtures)) {
+    const root = await temporaryRoot(t);
+    for (const file of fixture.paths) await write(root, file, "# User rule\n");
+    const scan = await new RuleRepository().addRoot(root, profile as keyof typeof profileFixtures);
+    assert.deepEqual(scan.rules.map((rule) => rule.relativePath).sort(), [...fixture.expected].sort(), profile);
+  }
+});
+
+test("authorized native tool rules can be read and edited without implying host load verification", async (t) => {
+  const root = await temporaryRoot(t);
+  const file = await write(root, ".codebuddy/rules/review.md", "# Original instruction\n");
+  const repository = new RuleRepository();
+  const scan = await repository.addRoot(root);
+  const summary = scan.rules.find(({ relativePath }) => relativePath === ".codebuddy/rules/review.md");
+  assert.ok(summary);
+  assert.equal(summary.format, "tool-rule");
+  assert.equal(summary.toolStatus, "known_path");
+  const detail = await repository.getRule(summary.id);
+  assert.equal(detail.content, "# Original instruction\n");
+  const updated = await repository.updateRule(summary.id, { content: "# Updated instruction\n", baseVersion: detail.contentVersion });
+  assert.equal(updated.format, "tool-rule");
+  assert.equal(await readFile(file, "utf8"), "# Updated instruction\n");
+  await assert.rejects(repository.createRule({ rootId: scan.root.id, relativeDirectory: ".codebuddy/rules", format: "tool-rule", content: "new" }),
+    (error: unknown) => error instanceof RuleRepositoryError && error.code === "INVALID_REQUEST");
+});
+
 test("test_custom_claude_rule_detail_and_update_revalidate_location", async (t) => {
   for (const profile of ["project", "claude-user"] as const) {
     const root = await temporaryRoot(t);

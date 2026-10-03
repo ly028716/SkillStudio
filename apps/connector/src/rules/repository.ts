@@ -178,7 +178,7 @@ export class RuleRepository {
   }
 
   async addRoot(inputPath: string, discoveryProfile: RuleRootDiscoveryProfile = "project"): Promise<RuleScanResult> {
-    if (!["project", "claude-user", "codex-user", "agent-skills-user"].includes(discoveryProfile)) {
+    if (!["project", "claude-user", "codex-user", "agent-skills-user", "trae-user", "workbuddy-user", "deepseek-harness-user"].includes(discoveryProfile)) {
       throw new RuleRepositoryError("INVALID_REQUEST", "规则目录发现配置无效。");
     }
     if (typeof inputPath !== "string" || inputPath.trim() === "" || !path.isAbsolute(inputPath)) {
@@ -688,8 +688,18 @@ export class RuleRepository {
 }
 
 function shouldVisitDirectory(relativePath: string, profile: RuleRootDiscoveryProfile): boolean {
-  if (profile === "project") return true;
-  if (profile === "codex-user") return false;
+  if (profile === "project") {
+    if (relativePath === ".trae") return true;
+    if (relativePath.startsWith(".trae/")) {
+      const segments = relativePath.split("/");
+      return segments[1] === "rules" && segments.length <= 5;
+    }
+    if (relativePath === ".qoder") return true;
+    if (relativePath.startsWith(".qoder/")) return relativePath === ".qoder/rules";
+    return true;
+  }
+  if (profile === "codex-user" || profile === "trae-user") return false;
+  if (profile === "workbuddy-user") return relativePath === "skills" || relativePath.startsWith("skills/") || relativePath === "rules" || relativePath.startsWith("rules/");
   return relativePath === "skills" || relativePath.startsWith("skills/") || (profile === "claude-user" && relativePath === "rules");
 }
 

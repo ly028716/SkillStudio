@@ -200,6 +200,7 @@ async function rollbackRoots(rules: RuleRepository, rootIds: string[]): Promise<
 
 const SUGGESTION_PROFILES: Record<RootSuggestionCandidate["id"], RuleRootDiscoveryProfile> = {
   "claude-config": "claude-user", "codex-config": "codex-user", "agent-skills": "agent-skills-user",
+  "trae-user-rules": "trae-user", "workbuddy-config": "workbuddy-user", "deepseek-harness-config": "deepseek-harness-user",
 };
 
 async function addBootstrapRoots(

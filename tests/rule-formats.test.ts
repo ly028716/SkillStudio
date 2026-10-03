@@ -39,6 +39,38 @@ test("test_standard_rule_filenames_keep_existing_classification", () => {
   assert.equal(classifyRuleFile("skill.md", "skills/example/skill.md", "claude-user"), null);
 });
 
+test("classifies documented domestic tool project and user rule paths", () => {
+  assert.equal(classifyRuleFile("security.md", ".trae/rules/security.md", "project"), "tool-rule");
+  assert.equal(classifyRuleFile("nested.md", ".trae/rules/a/b/c/nested.md", "project"), "tool-rule");
+  assert.equal(classifyRuleFile("security.md", ".codebuddy/rules/security.md", "project"), "tool-rule");
+  assert.equal(classifyRuleFile("security.md", ".codebuddy/rules/team/security.md", "project"), "tool-rule");
+  assert.equal(classifyRuleFile("CODEBUDDY.md", ".codebuddy/CODEBUDDY.md", "project"), "tool-rule");
+  assert.equal(classifyRuleFile("CODEBUDDY.md", "CODEBUDDY.md", "project"), "tool-rule");
+  assert.equal(classifyRuleFile("security.md", ".qoder/rules/security.md", "project"), "tool-rule");
+  assert.equal(classifyRuleFile("SKILL.md", ".dsh/skills/team/SKILL.md", "project"), "skill");
+  assert.equal(classifyRuleFile("first.md", "first.md", "trae-user"), "tool-rule");
+  assert.equal(classifyRuleFile("CODEBUDDY.md", "CODEBUDDY.md", "workbuddy-user"), "tool-rule");
+  assert.equal(classifyRuleFile("security.md", "rules/team/security.md", "workbuddy-user"), "tool-rule");
+  assert.equal(classifyRuleFile("SKILL.md", "skills/team/SKILL.md", "workbuddy-user"), "skill");
+  assert.equal(classifyRuleFile("AGENTS.md", "AGENTS.md", "workbuddy-user"), "agents");
+  assert.equal(classifyRuleFile("AGENTS.md", "AGENTS.md", "deepseek-harness-user"), "agents");
+  assert.equal(classifyRuleFile("SKILL.md", "skills/team/SKILL.md", "deepseek-harness-user"), "skill");
+  assert.equal(getRuleToolStatus("tool-rule"), "known_path");
+
+  for (const [name, relativePath] of [
+    ["too-deep.md", ".trae/rules/a/b/c/d/too-deep.md"],
+    ["outside.md", ".trae/other/outside.md"],
+    ["nested.md", ".qoder/rules/nested/nested.md"],
+    ["CODEBUDDY.local.md", "CODEBUDDY.local.md"],
+    ["wrong.md", "other/wrong.md"],
+  ]) {
+    assert.equal(classifyRuleFile(name!, relativePath!, "project"), null);
+  }
+  assert.equal(classifyRuleFile("other.md", "nested/other.md", "trae-user"), null);
+  assert.equal(classifyRuleFile("CODEBUDDY.md", "nested/CODEBUDDY.md", "workbuddy-user"), null);
+  assert.equal(classifyRuleFile("AGENTS.md", "nested/AGENTS.md", "deepseek-harness-user"), null);
+});
+
 test("classifies only the three supported rule file names", () => {
   assert.equal(classifyRuleFile("SKILL.md", "SKILL.md", "project"), "skill");
   assert.equal(classifyRuleFile("CLAUDE.md", "CLAUDE.md", "project"), "claude");

@@ -5,7 +5,7 @@ export interface RuleContentSummary {
   summary: string;
 }
 
-export type RuleRootDiscoveryProfile = "project" | "claude-user" | "codex-user" | "agent-skills-user";
+export type RuleRootDiscoveryProfile = "project" | "claude-user" | "codex-user" | "agent-skills-user" | "trae-user" | "workbuddy-user" | "deepseek-harness-user";
 
 const FORMAT_BY_FILE_NAME: Readonly<Record<string, RuleFormat>> = {
   "SKILL.md": "skill",
@@ -17,12 +17,33 @@ const TOOL_STATUS_BY_FORMAT: Readonly<Record<RuleFormat, RuleToolStatus>> = {
   skill: "generic",
   claude: "known_path",
   agents: "generic",
+  "tool-rule": "known_path",
 };
 
 /** Classifies a disk basename in the supported locations of its authorized root. */
 export function classifyRuleFile(fileName: string, relativePath: string, profile: RuleRootDiscoveryProfile): RuleFormat | null {
   const segments = relativePath.split("/");
   if (segments.some((segment) => segment === "" || segment === "." || segment === "..") || segments.at(-1) !== fileName) return null;
+  if (profile === "project") {
+    if (/\.md$/i.test(fileName)) {
+      if (segments[0] === ".trae" && segments[1] === "rules" && segments.length >= 3 && segments.length <= 6) return "tool-rule";
+      if (segments[0] === ".codebuddy" && segments[1] === "rules" && segments.length >= 3) return "tool-rule";
+      if ((relativePath === ".codebuddy/CODEBUDDY.md" || relativePath === "CODEBUDDY.md") && fileName === "CODEBUDDY.md") return "tool-rule";
+      if (segments[0] === ".qoder" && segments[1] === "rules" && segments.length === 3) return "tool-rule";
+    }
+  }
+  if (profile === "trae-user") return segments.length === 1 && /\.md$/i.test(fileName) ? "tool-rule" : null;
+  if (profile === "workbuddy-user") {
+    if (relativePath === "CODEBUDDY.md" && fileName === "CODEBUDDY.md") return "tool-rule";
+    if (segments[0] === "rules" && segments.length >= 2 && /\.md$/i.test(fileName)) return "tool-rule";
+    if (relativePath === "AGENTS.md" && fileName === "AGENTS.md") return "agents";
+    if (segments[0] === "skills" && segments.length >= 2 && fileName === "SKILL.md") return "skill";
+    return null;
+  }
+  if (profile === "deepseek-harness-user") {
+    if (relativePath === "AGENTS.md" && fileName === "AGENTS.md") return "agents";
+    return segments[0] === "skills" && segments.length >= 2 && fileName === "SKILL.md" ? "skill" : null;
+  }
   const claudeRulesDirectory = profile === "project" ? ".claude/rules/" : profile === "claude-user" ? "rules/" : null;
   if (claudeRulesDirectory !== null && relativePath === `${claudeRulesDirectory}${fileName}` && /\.md$/i.test(fileName)) {
     return "claude";
