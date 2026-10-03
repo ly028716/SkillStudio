@@ -375,6 +375,18 @@ test("Skill to Skill preview needs no new metadata and omits it from the request
   assert.match(markup, /生成预览/);
 });
 
+test("labels pairing suggestions with their host and falls back for unknown hosts", () => {
+  const label = (library as Record<string, unknown>).suggestionHostLabel as (host: string, suggestionId?: string) => string;
+  assert.equal(typeof label, "function", "expected the host-specific suggestion label helper");
+  assert.equal(label("claude-code"), "Claude Code");
+  assert.equal(label("codex"), "Codex");
+  assert.equal(label("codex", "agent-skills"), "Codex Skills");
+  assert.equal(label("trae"), "Trae");
+  assert.equal(label("workbuddy"), "WorkBuddy");
+  assert.equal(label("deepseek-harness"), "DeepSeek Harness");
+  assert.equal(label("future-tool"), "其他工具");
+});
+
 test("native tool-rule Markdown is labeled as a source format and is not offered as a sync target", () => {
   const source: RuleDetail = { ...rules[1]!, format: "tool-rule", relativePath: ".trae/rules/security.md", fileName: "security.md", content: "# Native rule" };
   const markup = renderToStaticMarkup(createElement(syncPanel.SyncPreviewPanel, { api: {} as ConnectorSessionClient, source, roots: [{ id: "workspace-a", path: "/rules" }], onComplete: () => undefined, onCancel: () => undefined }));

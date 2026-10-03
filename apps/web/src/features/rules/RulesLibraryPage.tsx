@@ -48,10 +48,21 @@ export function PairingRootSuggestions({ suggestions, selectedIds, onToggle, dis
     {suggestions.map((suggestion) => <label className="root-suggestion" key={suggestion.id}>
       <input type="checkbox" checked={suggestion.available && selectedIds.includes(suggestion.id)} disabled={disabled || !suggestion.available}
         onChange={(event) => onToggle(suggestion.id, event.target.checked)} />
-      <span><strong>{suggestion.host === "claude-code" ? "Claude Code" : suggestion.id === "agent-skills" ? "Codex Skills" : "Codex"}</strong>
+      <span><strong>{suggestionHostLabel(suggestion.host, suggestion.id)}</strong>
         <code>{suggestion.path}</code><span>{suggestion.purpose}</span><span className="suggestion-status">{suggestion.available ? "目录可用" : "目录不可用，无法选择"}</span></span>
     </label>)}
   </fieldset>;
+}
+
+export function suggestionHostLabel(host: string, suggestionId?: string): string {
+  switch (host) {
+    case "claude-code": return "Claude Code";
+    case "codex": return suggestionId === "agent-skills" ? "Codex Skills" : "Codex";
+    case "trae": return "Trae";
+    case "workbuddy": return "WorkBuddy";
+    case "deepseek-harness": return "DeepSeek Harness";
+    default: return "其他工具";
+  }
 }
 
 /** The App retains this client while navigating away, so its in-memory session can be reused. */
