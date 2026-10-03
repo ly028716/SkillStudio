@@ -414,6 +414,23 @@ test("restoreSession rejects an unauthorized or malformed session response", asy
   await assert.rejects(offline.restoreSession(), (error: unknown) => error instanceof client.SessionRestoreError && error.reason === "unavailable");
 });
 
+test("a late session restore cannot overwrite roots from a newer bootstrap", async () => {
+  let resolveRestore!: (response: Response) => void;
+  const delayedRestore = new Promise<Response>((resolve) => { resolveRestore = resolve; });
+  const newerRoots = [{ schemaVersion: "2026-09-10", id: "new-root", path: "C:\\new-rules" }];
+  const olderRoots = [{ schemaVersion: "2026-09-10", id: "old-root", path: "C:\\old-rules" }];
+  const api = client.createConnectorSessionClient(async (input) => String(input).endsWith("/api/session")
+    ? delayedRestore
+    : Response.json({ schemaVersion: "2026-09-10", requestId: "bootstrap", data: { roots: newerRoots } }), "");
+
+  const olderRequest = api.restoreSession();
+  await api.bootstrap("bootstrap-token", ["C:\\new-rules"]);
+  resolveRestore(Response.json({ schemaVersion: "2026-09-10", requestId: "old-session", data: { roots: olderRoots } }));
+
+  assert.deepEqual(await olderRequest, newerRoots);
+  assert.deepEqual(api.getRoots(), newerRoots);
+});
+
 test("sync client rejects malformed responses and preserves distinct service errors", async () => {
   for (const badData of [{ ...syncPreview, canConfirm: "yes" }, { ...syncPreview, expiresAt: "invalid" }, { ...syncPreview, warnings: [{ kind: "other", message: "bad" }] }]) {
     const api = client.createConnectorSessionClient(async () => response({ schemaVersion: "2026-09-10", requestId: "request-123", data: badData }), "");

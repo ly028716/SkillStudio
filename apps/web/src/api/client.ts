@@ -374,6 +374,7 @@ function rulePath(options: GetRulesOptions = {}): string {
 
 export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: string): ConnectorSessionClient {
   let authorizedRoots: RuleRoot[] = [];
+  let sessionGeneration = 0;
 
   async function writeRule<T>(path: string, method: "POST" | "PUT", body: unknown): Promise<T> {
     try {
@@ -443,6 +444,7 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
       }
     },
     async bootstrap(bootstrapToken, roots, suggestionIds) {
+      const generation = ++sessionGeneration;
       try {
         const response = await fetchImpl(`${resolveConnectorBaseUrl(baseUrl)}/api/bootstrap`, {
           method: "POST",
@@ -462,7 +464,7 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
         if (!isEnvelope(envelope) || !isRecord(envelope.data) || !Array.isArray(envelope.data.roots) || !envelope.data.roots.every(isRuleRoot)) {
           throw new ConnectorUnavailableError();
         }
-        authorizedRoots = envelope.data.roots;
+        if (generation === sessionGeneration) authorizedRoots = envelope.data.roots;
         return [...authorizedRoots];
       } catch (error) {
         if (error instanceof ConnectorUnavailableError || error instanceof PairingRequestError) throw error;
@@ -473,20 +475,21 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
       return authorizedRoots.map((root) => ({ ...root }));
     },
     async restoreSession() {
+      const generation = ++sessionGeneration;
       try {
         const response = await fetchImpl(`${resolveConnectorBaseUrl(baseUrl)}/api/session`, {
           credentials: "same-origin",
           headers: { Accept: "application/json" },
         });
         if (response.status === 401) {
-          authorizedRoots = [];
+          if (generation === sessionGeneration) authorizedRoots = [];
           throw new SessionRestoreError("unauthorized");
         }
         if (!response.ok) throw new SessionRestoreError("unavailable");
         const envelope: unknown = await response.json();
         if (!isEnvelope(envelope) || !isRecord(envelope.data) || !Array.isArray(envelope.data.roots)
           || !envelope.data.roots.every(isRuleRoot)) throw new SessionRestoreError("unavailable");
-        authorizedRoots = envelope.data.roots;
+        if (generation === sessionGeneration) authorizedRoots = envelope.data.roots;
         return [...authorizedRoots];
       } catch (error) {
         if (error instanceof SessionRestoreError) throw error;
