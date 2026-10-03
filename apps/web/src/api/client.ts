@@ -7,6 +7,7 @@ import {
   type HarnessReport,
   type RuleDetail,
   type RuleFormat,
+  type WritableRuleFormat,
   type RuleRoot,
   type RuleRootSuggestion,
   type RootSuggestionId,
@@ -38,7 +39,8 @@ const factStatuses = new Set<CapabilityFact["status"]>([
   "unknown",
   "unsupported",
 ]);
-const ruleFormats = new Set<RuleFormat>(["skill", "claude", "agents"]);
+const ruleFormats = new Set<RuleFormat>(["skill", "claude", "agents", "tool-rule"]);
+const writableRuleFormats = new Set<WritableRuleFormat>(["skill", "claude", "agents"]);
 const ruleToolStatuses = new Set<RuleSummary["toolStatus"]>(["known_path", "generic", "unknown"]);
 const adapterStatuses = new Set<ToolAdapterCapabilityStatus>(["supported", "partial", "unknown", "unsupported"]);
 const adapterCapabilityKeys = new Set<ToolAdapterCapabilityKey>(["discovery", "read", "write", "loadVerification"]);
@@ -186,7 +188,10 @@ function isRuleRootSuggestion(value: unknown): value is RuleRootSuggestion {
   return isRecord(value)
     && value.schemaVersion === CONTRACT_SCHEMA_VERSION
     && ((value.id === "claude-config" && value.host === "claude-code")
-      || ((value.id === "codex-config" || value.id === "agent-skills") && value.host === "codex"))
+      || ((value.id === "codex-config" || value.id === "agent-skills") && value.host === "codex")
+      || (value.id === "trae-user-rules" && value.host === "trae")
+      || (value.id === "workbuddy-config" && value.host === "workbuddy")
+      || (value.id === "deepseek-harness-config" && value.host === "deepseek-harness"))
     && typeof value.path === "string" && value.path.length > 0
     && typeof value.purpose === "string"
     && typeof value.available === "boolean";
@@ -205,7 +210,7 @@ function isSyncPreview(value: unknown): value is SyncPreview {
     && typeof value.expiresAt === "string" && Number.isFinite(Date.parse(value.expiresAt)) && isSyncSource(value.source)
     && typeof target.rootId === "string" && typeof target.directory === "string"
     && typeof target.relativePath === "string" && typeof target.absolutePath === "string"
-    && typeof target.format === "string" && ruleFormats.has(target.format as RuleFormat)
+    && typeof target.format === "string" && writableRuleFormats.has(target.format as WritableRuleFormat)
     && (target.state === "missing" || target.state === "existing" || target.state === "unchanged")
     && (target.contentVersion === null || typeof target.contentVersion === "string")
     && (target.currentContent === null || typeof target.currentContent === "string")
@@ -220,7 +225,7 @@ function isSyncRecord(value: unknown): value is SyncRecord {
   if (!isRecord(value) || !isRecord(value.target)) return false;
   return typeof value.id === "string" && typeof value.time === "string" && isSyncSource(value.source)
     && typeof value.target.rootId === "string" && typeof value.target.relativePath === "string"
-    && typeof value.target.format === "string" && ruleFormats.has(value.target.format as RuleFormat)
+    && typeof value.target.format === "string" && writableRuleFormats.has(value.target.format as WritableRuleFormat)
     && typeof value.status === "string" && syncStatuses.has(value.status as SyncRecord["status"])
     && (value.errorCode === undefined || typeof value.errorCode === "string")
     && (value.reason === undefined || typeof value.reason === "string");

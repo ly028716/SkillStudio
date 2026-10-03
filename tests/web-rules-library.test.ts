@@ -375,6 +375,16 @@ test("Skill to Skill preview needs no new metadata and omits it from the request
   assert.match(markup, /生成预览/);
 });
 
+test("native tool-rule Markdown is labeled as a source format and is not offered as a sync target", () => {
+  const source: RuleDetail = { ...rules[1]!, format: "tool-rule", relativePath: ".trae/rules/security.md", fileName: "security.md", content: "# Native rule" };
+  const markup = renderToStaticMarkup(createElement(syncPanel.SyncPreviewPanel, { api: {} as ConnectorSessionClient, source, roots: [{ id: "workspace-a", path: "/rules" }], onComplete: () => undefined, onCancel: () => undefined }));
+  assert.match(markup, /宿主原生规则 Markdown/);
+  assert.doesNotMatch(markup, /<option[^>]*>宿主原生规则 Markdown<\/option>/);
+  const canConvert = (library as Record<string, unknown>).canConvertRule as (format: string) => boolean;
+  assert.equal(canConvert("tool-rule"), false);
+  assert.equal(canConvert("agents"), true);
+});
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (error: unknown) => void;

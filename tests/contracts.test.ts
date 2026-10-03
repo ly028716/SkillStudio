@@ -13,7 +13,21 @@ import {
   type RuleScanResult,
   type RootSuggestionId,
   type RuleRootSuggestion,
+  type CreateRuleRequest,
+  type WritableRuleFormat,
 } from "@skillstudio/contracts";
+
+test("write contracts limit client-authored formats to supported standard Markdown targets", () => {
+  const format: WritableRuleFormat = "agents";
+  const request: CreateRuleRequest = { rootId: "root-1", relativeDirectory: ".", format, content: "# Instructions" };
+  // @ts-expect-error Native host files are discoverable/editable, not creatable through fixed-name writes.
+  const unsafeCreate: CreateRuleRequest = { ...request, format: "tool-rule" };
+  // @ts-expect-error Native host files are not conversion targets.
+  const unsafeTarget: CreateSyncPreviewRequest["targetFormat"] = "tool-rule";
+  assert.equal(request.format, "agents");
+  assert.equal(unsafeCreate.format, "tool-rule");
+  assert.equal(unsafeTarget, "tool-rule");
+});
 
 test("models sync previews and metadata-only records", () => {
   const request: CreateSyncPreviewRequest = {

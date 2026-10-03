@@ -4,6 +4,8 @@ export type HarnessKind = "codex" | "hermes" | "deepseek";
 
 /** The supported on-disk rule document formats for the current MVP foundation. */
 export type RuleFormat = "skill" | "claude" | "agents" | "tool-rule";
+/** Formats this client can safely author with the current fixed-filename writers. */
+export type WritableRuleFormat = Exclude<RuleFormat, "tool-rule">;
 
 /** How confidently the owning tool associates this document with a known path. */
 export type RuleToolStatus = "known_path" | "generic" | "unknown";
@@ -58,7 +60,7 @@ export interface ToolAdapterReport {
 export interface CreateRuleRequest {
   rootId: string;
   relativeDirectory: string;
-  format: RuleFormat;
+  format: WritableRuleFormat;
   content: string;
 }
 
@@ -120,7 +122,7 @@ export interface CreateSyncPreviewRequest {
   sourceVersion: string;
   targetRootId: string;
   targetDirectory: string;
-  targetFormat: RuleFormat;
+  targetFormat: WritableRuleFormat;
   skillMetadata?: SkillMetadata;
 }
 
@@ -149,7 +151,7 @@ export interface SyncPreview {
     directory: string;
     relativePath: string;
     absolutePath: string;
-    format: RuleFormat;
+    format: WritableRuleFormat;
     state: "missing" | "existing" | "unchanged";
     contentVersion: string | null;
     currentContent: string | null;
@@ -166,7 +168,7 @@ export interface SyncRecord {
   target: {
     rootId: string;
     relativePath: string;
-    format: RuleFormat;
+    format: WritableRuleFormat;
   };
   status: "created" | "updated" | "unchanged" | "conflict" | "failed";
   errorCode?: string;

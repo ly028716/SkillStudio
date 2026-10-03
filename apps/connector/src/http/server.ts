@@ -80,7 +80,7 @@ function parseRuleQuery(searchParams: URLSearchParams): { query?: string; format
   const query = searchParams.get("q");
   const format = searchParams.get("format");
   if (query !== null && query.length > 200) return null;
-  if (format !== null && format !== "skill" && format !== "claude" && format !== "agents") return null;
+  if (format !== null && format !== "skill" && format !== "claude" && format !== "agents" && format !== "tool-rule") return null;
   return {
     ...(query === null ? {} : { query }),
     ...(format === null ? {} : { format }),

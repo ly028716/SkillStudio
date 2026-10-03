@@ -580,6 +580,30 @@ test("sync rejects malformed and oversized bodies and permits confirmation body 
   });
 });
 
+test("accepts tool-rule as a read-only rule list filter", async () => {
+  await withConnector(async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/rules?format=tool-rule`, { headers: syncHeaders() });
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json() as { data: unknown[] }).data, []);
+  }, { isRuleSessionAuthorized: () => true });
+});
+
+test("create and sync endpoints reject tool-rule as a writable format", async () => {
+  await withRules(async (_rules, _summaries, source) => {
+    await withConnector(async (baseUrl) => {
+      const create = await fetch(`${baseUrl}/api/rules`, { method: "POST", headers: syncHeaders(), body: JSON.stringify({
+        rootId: source.rootId, relativeDirectory: "new", format: "tool-rule", content: "# Native rule",
+      }) });
+      assert.equal(create.status, 400);
+
+      const target = await postSync(baseUrl, "/api/sync/previews", {
+        ...syncRequest(source, source.rootId), targetFormat: "tool-rule",
+      });
+      assert.equal(target.status, 400);
+    }, { ...syncSessionOptions(_rules, new Set([source.rootId])), isRuleSessionAuthorized: () => true, isRuleRootAuthorized: () => true });
+  });
+});
+
 test("sync binds previews to sessions, reauthorizes roots on confirm and redacts conflict errors", async () => {
   await withRules(async (rules, _summaries, source) => {
     const allowedRoots = new Set([source.rootId]);

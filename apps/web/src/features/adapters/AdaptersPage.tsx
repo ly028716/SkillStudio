@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-import type { ToolAdapterCapability, ToolAdapterCapabilityKey, ToolAdapterCapabilityStatus, ToolAdapterReport } from "@skillstudio/contracts";
+import type { RuleFormat, ToolAdapterCapability, ToolAdapterCapabilityKey, ToolAdapterCapabilityStatus, ToolAdapterReport } from "@skillstudio/contracts";
 import { getToolAdapters } from "../../api/client.js";
 
 const statusMeta: Record<ToolAdapterCapabilityStatus, { label: string; tone: string }> = {
@@ -17,7 +17,8 @@ const capabilityLabels: Record<ToolAdapterCapabilityKey, string> = {
   loadVerification: "宿主加载验证",
 };
 
-const formatLabels = { agents: "AGENTS.md", claude: "CLAUDE.md", skill: "SKILL.md" } as const;
+const formatLabels: Record<RuleFormat, string> = { agents: "AGENTS.md", claude: "CLAUDE.md", skill: "SKILL.md", "tool-rule": "宿主原生规则 Markdown" };
+export function adapterFormatLabel(format: RuleFormat): string { return formatLabels[format]; }
 const scopeLabels = { repository: "仓库", user: "用户", system: "系统", not_configured: "未配置" } as const;
 
 function EvidenceList({ capability }: { capability: ToolAdapterCapability }) {
@@ -41,7 +42,7 @@ function AdapterCard({ report }: { report: ToolAdapterReport }) {
     <div className="adapter-content">
       <section className="adapter-section" aria-label={`${report.displayName} 支持格式`}>
         <h3>支持格式</h3>
-        <div className="adapter-format-list">{report.supportedFormats.length === 0 ? <span>尚未确认</span> : report.supportedFormats.map((format) => <span key={format}>{formatLabels[format]}</span>)}</div>
+        <div className="adapter-format-list">{report.supportedFormats.length === 0 ? <span>尚未确认</span> : report.supportedFormats.map((format) => <span key={format}>{adapterFormatLabel(format)}</span>)}</div>
       </section>
       <section className="adapter-section" aria-label={`${report.displayName} 发现位置`}>
         <h3>发现位置</h3>

@@ -1,6 +1,6 @@
 import React, { useEffect, useReducer, useState } from "react";
 
-import type { CreateSyncPreviewRequest, RuleDetail, RuleFormat, RuleRoot, SyncPreview, SyncRecord } from "@skillstudio/contracts";
+import type { CreateSyncPreviewRequest, RuleDetail, RuleFormat, WritableRuleFormat, RuleRoot, SyncPreview, SyncRecord } from "@skillstudio/contracts";
 import { ConnectorUnavailableError, SyncRequestError, type ConnectorSessionClient } from "../../api/client.js";
 
 type DiffLine = { kind: "same" | "added" | "removed"; text: string };
@@ -64,7 +64,7 @@ export function SyncRecordsView({ records }: { records: SyncRecord[] }) {
   </section>;
 }
 
-export interface SyncFormState { rootId: string; directory: string; format: RuleFormat; skillName: string; skillDescription: string; }
+export interface SyncFormState { rootId: string; directory: string; format: WritableRuleFormat; skillName: string; skillDescription: string; }
 export interface SyncPreviewState { preview: SyncPreview | null; busy: "preview" | "confirm" | null; stale: boolean; error: string; record: SyncRecord | null; }
 type SyncPreviewAction =
   | { type: "formChanged" | "previewStarted" | "confirmStarted" }
@@ -142,7 +142,8 @@ export function createSyncActions({ api, source, getForm, getState, dispatch, on
   };
 }
 
-const formatLabel: Record<RuleFormat, string> = { agents: "AGENTS.md", claude: "CLAUDE.md", skill: "SKILL.md" };
+const formatLabel: Record<RuleFormat, string> = { agents: "AGENTS.md", claude: "CLAUDE.md", skill: "SKILL.md", "tool-rule": "宿主原生规则 Markdown" };
+const writableFormats: WritableRuleFormat[] = ["agents", "claude", "skill"];
 const targetStateLabel = { missing: "将新建", existing: "将更新", unchanged: "内容未变化" } as const;
 
 export function SyncPreviewView({ preview, confirming, stale, onConfirm }: { preview: SyncPreview; confirming: boolean; stale: boolean; onConfirm: () => void }) {
@@ -173,7 +174,7 @@ export interface SyncPreviewPanelProps {
 export function SyncPreviewPanel({ api, source, roots, onComplete, onCancel, onReloadSource, onConfirmSettled }: SyncPreviewPanelProps) {
   const [rootId, setRootId] = useState(roots[0]?.id ?? "");
   const [directory, setDirectory] = useState(".");
-  const [format, setFormat] = useState<RuleFormat>(source.format);
+  const [format, setFormat] = useState<WritableRuleFormat>(source.format === "tool-rule" ? "agents" : source.format);
   const [skillName, setSkillName] = useState("");
   const [skillDescription, setSkillDescription] = useState("");
   const [state, dispatch] = useReducer(syncPreviewReducer, undefined, initialSyncPreviewState);
@@ -196,7 +197,7 @@ export function SyncPreviewPanel({ api, source, roots, onComplete, onCancel, onR
   return <section className="sync-panel" aria-label="转换或同步规则">
     <div className="create-panel-heading"><div><p className="eyebrow">RULE SYNC</p><h2>转换 / 同步规则</h2></div><button className="secondary-action" type="button" onClick={actions.cancel} disabled={busy !== null}>取消</button></div>
     <p className="sync-source">源：{source.relativePath} · {formatLabel[source.format]} · {source.contentVersion}</p>
-    <div className="sync-fields"><label>授权目标根目录<select value={rootId} onChange={(event) => changeForm(() => setRootId(event.target.value))}>{roots.map((root) => <option key={root.id} value={root.id}>{root.path}</option>)}</select></label><label>根内相对目录<input value={directory} onChange={(event) => changeForm(() => setDirectory(event.target.value))} /></label><label>目标格式<select value={format} onChange={(event) => changeForm(() => setFormat(event.target.value as RuleFormat))}>{(Object.keys(formatLabel) as RuleFormat[]).map((item) => <option key={item} value={item}>{formatLabel[item]}</option>)}</select></label></div>
+    <div className="sync-fields"><label>授权目标根目录<select value={rootId} onChange={(event) => changeForm(() => setRootId(event.target.value))}>{roots.map((root) => <option key={root.id} value={root.id}>{root.path}</option>)}</select></label><label>根内相对目录<input value={directory} onChange={(event) => changeForm(() => setDirectory(event.target.value))} /></label><label>目标格式<select value={format} onChange={(event) => changeForm(() => setFormat(event.target.value as WritableRuleFormat))}>{writableFormats.map((item) => <option key={item} value={item}>{formatLabel[item]}</option>)}</select></label></div>
     {needsMetadata && <div className="sync-fields sync-skill-fields"><label>Skill 名称（必填）<input value={skillName} onChange={(event) => changeForm(() => setSkillName(event.target.value))} /></label><label>Skill 描述（必填）<input value={skillDescription} onChange={(event) => changeForm(() => setSkillDescription(event.target.value))} /></label></div>}
     <button type="button" className="secondary-action" disabled={busy !== null || !rootId || (needsMetadata && (!skillName.trim() || !skillDescription.trim()))} onClick={() => void actions.createPreview()}>{busy === "preview" ? "正在生成预览…" : "生成预览"}</button>
     {error && <p className="write-error" role="alert">{error}</p>}

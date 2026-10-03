@@ -9,6 +9,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { CapabilityFact, CreateSyncPreviewRequest, HarnessReport, RuleDetail, RuleSummary, SyncPreview, SyncRecord } from "@skillstudio/contracts";
 import * as client from "../apps/web/src/api/client.js";
 import * as statusScreen from "../apps/web/src/App.js";
+import * as adaptersPage from "../apps/web/src/features/adapters/AdaptersPage.js";
 import { createConnectorServer } from "../apps/connector/src/http/server.js";
 
 const checkedAt = "2026-09-10T12:00:00.000Z";
@@ -273,6 +274,20 @@ test("accepts custom Claude filenames in summaries and details and rejects empty
   }
 });
 
+test("accepts discovered native tool rules and validates their source format in sync responses", async () => {
+  const native = { ...rules[0]!, format: "tool-rule" as const, relativePath: ".trae/rules/security.md", fileName: "security.md" };
+  const detail = { ...native, content: "# Native host rules\n" };
+  const envelope = (data: unknown) => ({ schemaVersion: "2026-09-10", requestId: "request-123", data });
+  assert.deepEqual(await getRules(async () => response(envelope([native])), "http://127.0.0.1:4317"), [native]);
+  assert.deepEqual(await getRule(async () => response(envelope(detail)), "http://127.0.0.1:4317", native.id), detail);
+  const nativeSourcePreview = { ...syncPreview, source: { ...syncPreview.source, format: "tool-rule" } };
+  const api = client.createConnectorSessionClient(async () => response(envelope(nativeSourcePreview)), "");
+  await assert.doesNotReject(api.createSyncPreview(syncRequest));
+  const nativeTargetPreview = { ...syncPreview, target: { ...syncPreview.target, format: "tool-rule" } };
+  const invalidTargetApi = client.createConnectorSessionClient(async () => response(envelope(nativeTargetPreview)), "");
+  await assert.rejects(invalidTargetApi.createSyncPreview(syncRequest), client.ConnectorUnavailableError);
+});
+
 test("rejects unknown rule enums, malformed envelopes, and unauthorized rules responses", async () => {
   const invalidResponses = [
     { schemaVersion: "2026-09-10", requestId: "request-123", data: [{ ...rules[0]!, format: "other" }] },
@@ -332,6 +347,10 @@ test("renders the display-only loading state before Connector results arrive", (
 
   assert.match(markup, /正在读取本地发现证据/);
   assert.doesNotMatch(markup, /API.?key|开始执行|运行 Harness/i);
+});
+
+test("labels native host rule formats in the adapter summary", () => {
+  assert.equal(adaptersPage.adapterFormatLabel("tool-rule"), "宿主原生规则 Markdown");
 });
 
 test("sync client sends paired Bearer requests and confirms with previewId only", async () => {
