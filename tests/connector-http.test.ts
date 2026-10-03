@@ -731,8 +731,14 @@ test("test_root_suggestions_require_unused_bootstrap_token", async () => {
     assert.equal(response.status, 200);
     assertSafeJsonHeaders(response);
     const candidates = (await response.json() as { data: RuleRootSuggestion[] }).data;
-    assert.deepEqual(candidates.map(({ id }) => id), ["claude-config", "codex-config", "agent-skills"]);
-    assert.ok(candidates.every(({ available }) => available));
+    assert.deepEqual(candidates.map(({ id, available }) => ({ id, available })), [
+      { id: "claude-config", available: true },
+      { id: "codex-config", available: true },
+      { id: "agent-skills", available: true },
+      { id: "trae-user-rules", available: false },
+      { id: "workbuddy-config", available: false },
+      { id: "deepseek-harness-config", available: false },
+    ]);
     assert.equal(rules.listRoots().length, 0);
     assert.equal((await pairSuggestedRoots(baseUrl, { roots: [path.join(home, ".codex")] })).status, 201);
     assert.equal((await suggestionLookup(baseUrl)).status, 401);
