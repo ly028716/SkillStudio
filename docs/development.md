@@ -35,6 +35,22 @@ Connector 只监听 `http://127.0.0.1:4317`。配对成功后，bootstrap token 
 
 返回规则库页面时，仍有效的页面内存会话可恢复规则与本次 Connector 进程内的同步记录。
 
+## 标准目录候选与授权
+
+输入 bootstrap token 后点击“检查常见规则目录”。`POST /api/root-suggestions` 使用 bootstrap Bearer 凭据，只检查候选是否为可用的真实目录，不枚举或读取其中内容，也不消费 token。页面显示可用/不可用状态，三个候选默认均未勾选，不可用目录不能选择。
+
+| 候选 ID | 根目录 | 选择并成功配对后的扫描范围 |
+| --- | --- | --- |
+| `claude-config` | `CLAUDE_CONFIG_DIR`；未设置或空白时为 `~/.claude` | 根级 `CLAUDE.md`、直接子文件 `rules/*.md`、`skills/**/SKILL.md` |
+| `codex-config` | `~/.codex` | 仅根级 `AGENTS.md` |
+| `agent-skills` | `~/.agents` | 仅 `skills/**/SKILL.md` |
+
+`~` 表示 Connector 所在系统的用户主目录。`CLAUDE_CONFIG_DIR` 在 Connector 启动时解析并在该进程内保持稳定；相对值按启动工作目录解析。需要覆盖时，在启动 Connector 前设置 `$env:CLAUDE_CONFIG_DIR`。
+
+手动项目根输入继续兼容，使用通用 `SKILL.md`、`CLAUDE.md`、`AGENTS.md` 发现并额外识别 `.claude/rules/*.md`。配对提交 `roots` 与选中的 `suggestionIds`，候选路径由 Connector 解析；路径建议不自动授权，未选候选不扫描。相同规范路径只登记一次，选中候选的扫描范围优先；未知/重复候选 ID、失效候选或不同路径的嵌套重叠使整个配对失败且不留下部分授权。重叠时应选择父根或子候选中的一个。
+
+自定义 Claude Rule 只允许上述 `.claude/rules/*.md` 或 `rules/*.md` 的直接子文件，`.md` 扩展名大小写不敏感并保留磁盘实际文件名；普通 Markdown 和更深层自定义 Markdown 不进入索引。已有精确标准文件名按各授权根的发现范围分类。已发现自定义规则可读取、显式保存并进行版本冲突保护，也可作为转换源；新建和同步目标仍只用三个固定文件名。
+
 ## 规则文件创建与保存
 
 - 页面只能对本次会话登记的规则根目录执行创建与保存。
@@ -56,7 +72,7 @@ Connector 只监听 `http://127.0.0.1:4317`。配对成功后，bootstrap token 
 - `GET /api/adapters` 返回静态适配器清单，不需要配对规则会话。
 - 清单覆盖通用 `AGENTS.md`、Claude Code、Agent Skills 与 Codex；每项能力按发现、读取、写入和宿主加载验证分别标记，并附证据来源。
 - 官方文档证据描述宿主公开约定；“当前实现”证据描述 SkillStudio 的扫描与写入边界。两者都不表示当前机器已安装该工具或特定会话已加载规则。
-- Claude Code 的 `CLAUDE.md` 与 `SKILL.md` 可在授权根目录内扫描；任意名称的 `.claude/rules/*.md` 尚未进入索引。用户级目录只有被显式登记为根目录后才会扫描。
+- Claude Code 与 Codex 的 `discovery` 为 `supported`，总状态为 `partial`，`loadVerification` 为 `unsupported`。发现说明分别列出项目与已授权候选的范围；Agent Skills 的标准用户级目录也可通过候选授权加入。
 - 国内工具尚未选型，因此显示待验证，不声明支持。
 
 ## 安全边界

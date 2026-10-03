@@ -8,6 +8,8 @@ import {
   type RuleDetail,
   type RuleFormat,
   type RuleRoot,
+  type RuleRootSuggestion,
+  type RootSuggestionId,
   type RuleSummary,
   type RuleWriteConflict,
   type SyncPreview,
@@ -37,7 +39,6 @@ const factStatuses = new Set<CapabilityFact["status"]>([
   "unsupported",
 ]);
 const ruleFormats = new Set<RuleFormat>(["skill", "claude", "agents"]);
-const ruleFileNames = new Set<RuleSummary["fileName"]>(["SKILL.md", "CLAUDE.md", "AGENTS.md"]);
 const ruleToolStatuses = new Set<RuleSummary["toolStatus"]>(["known_path", "generic", "unknown"]);
 const adapterStatuses = new Set<ToolAdapterCapabilityStatus>(["supported", "partial", "unknown", "unsupported"]);
 const adapterCapabilityKeys = new Set<ToolAdapterCapabilityKey>(["discovery", "read", "write", "loadVerification"]);
@@ -46,6 +47,13 @@ export class ConnectorUnavailableError extends Error {
   constructor() {
     super("无法连接本地连接器");
     this.name = "ConnectorUnavailableError";
+  }
+}
+
+export class PairingRequestError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+    this.name = "PairingRequestError";
   }
 }
 
@@ -150,7 +158,7 @@ function isRuleSummary(value: unknown): value is RuleSummary {
     && typeof value.rootId === "string"
     && typeof value.relativePath === "string"
     && typeof value.fileName === "string"
-    && ruleFileNames.has(value.fileName as RuleSummary["fileName"])
+    && value.fileName.length > 0
     && typeof value.format === "string"
     && ruleFormats.has(value.format as RuleFormat)
     && typeof value.title === "string"
@@ -172,6 +180,16 @@ function isRuleRoot(value: unknown): value is RuleRoot {
     && value.schemaVersion === CONTRACT_SCHEMA_VERSION
     && typeof value.id === "string"
     && typeof value.path === "string";
+}
+
+function isRuleRootSuggestion(value: unknown): value is RuleRootSuggestion {
+  return isRecord(value)
+    && value.schemaVersion === CONTRACT_SCHEMA_VERSION
+    && ((value.id === "claude-config" && value.host === "claude-code")
+      || ((value.id === "codex-config" || value.id === "agent-skills") && value.host === "codex"))
+    && typeof value.path === "string" && value.path.length > 0
+    && typeof value.purpose === "string"
+    && typeof value.available === "boolean";
 }
 
 function isSyncSource(value: unknown): value is SyncSource {
@@ -322,7 +340,8 @@ export function getRule(fetchImpl: typeof fetch, baseUrl: string, id: string): P
 }
 
 export interface ConnectorSessionClient {
-  bootstrap(bootstrapToken: string, roots: string[]): Promise<RuleRoot[]>;
+  getRootSuggestions(bootstrapToken: string): Promise<RuleRootSuggestion[]>;
+  bootstrap(bootstrapToken: string, roots: string[], suggestionIds?: RootSuggestionId[]): Promise<RuleRoot[]>;
   getRoots(): RuleRoot[];
   getRules(options?: GetRulesOptions): Promise<RuleSummary[]>;
   getRule(id: string): Promise<RuleDetail>;
@@ -391,7 +410,25 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
   }
 
   return {
-    async bootstrap(bootstrapToken, roots) {
+    async getRootSuggestions(bootstrapToken) {
+      try {
+        const response = await fetchImpl(`${resolveConnectorBaseUrl(baseUrl)}/api/root-suggestions`, {
+          method: "POST",
+          headers: { Accept: "application/json", Authorization: `Bearer ${bootstrapToken}` },
+        });
+        if (!response.ok) throw new ConnectorUnavailableError();
+        const envelope: unknown = await response.json();
+        if (!isEnvelope(envelope) || !Array.isArray(envelope.data) || !envelope.data.every(isRuleRootSuggestion)
+          || new Set(envelope.data.map((suggestion) => suggestion.id)).size !== envelope.data.length) {
+          throw new ConnectorUnavailableError();
+        }
+        return envelope.data;
+      } catch (error) {
+        if (error instanceof ConnectorUnavailableError) throw error;
+        throw new ConnectorUnavailableError();
+      }
+    },
+    async bootstrap(bootstrapToken, roots, suggestionIds) {
       try {
         const response = await fetchImpl(`${resolveConnectorBaseUrl(baseUrl)}/api/bootstrap`, {
           method: "POST",
@@ -400,10 +437,13 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
             Authorization: `Bearer ${bootstrapToken}`,
             "Content-Type": "application/json",
           },
-          body: JSON.stringify({ roots }),
+          body: JSON.stringify({ roots, ...(suggestionIds === undefined ? {} : { suggestionIds }) }),
         });
-        if (!response.ok) throw new ConnectorUnavailableError();
         const envelope: unknown = await response.json();
+        if (!response.ok && isRecord(envelope) && typeof envelope.code === "string" && typeof envelope.message === "string") {
+          throw new PairingRequestError(envelope.code, envelope.message);
+        }
+        if (!response.ok) throw new ConnectorUnavailableError();
         if (!isEnvelope(envelope) || !isRecord(envelope.data) || typeof envelope.data.sessionToken !== "string" || !Array.isArray(envelope.data.roots) || !envelope.data.roots.every(isRuleRoot)) {
           throw new ConnectorUnavailableError();
         }
@@ -411,7 +451,7 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
         authorizedRoots = envelope.data.roots;
         return [...authorizedRoots];
       } catch (error) {
-        if (error instanceof ConnectorUnavailableError) throw error;
+        if (error instanceof ConnectorUnavailableError || error instanceof PairingRequestError) throw error;
         throw new ConnectorUnavailableError();
       }
     },

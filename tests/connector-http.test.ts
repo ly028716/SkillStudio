@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 
-import { type CreateSyncPreviewRequest, type HarnessReport, type RuleDetail, type RuleSummary, type SyncPreview, type SyncRecord } from "@skillstudio/contracts";
+import { type CreateSyncPreviewRequest, type HarnessReport, type RuleDetail, type RuleRootSuggestion, type RuleSummary, type SyncPreview, type SyncRecord } from "@skillstudio/contracts";
 import { createConnectorServer } from "../apps/connector/src/http/server.js";
 import { RuleRepository, RuleRepositoryError } from "../apps/connector/src/rules/repository.js";
 import { RuleSessionStore } from "../apps/connector/src/auth/sessions.js";
@@ -22,7 +22,7 @@ const reports: HarnessReport[] = ["codex", "hermes", "deepseek"].map((kind) => (
 
 async function withConnector(
   run: (baseUrl: string) => Promise<void>,
-  options: { rules?: RuleRepository; sync?: RuleSyncService; isRuleSessionAuthorized?: () => boolean; isRuleRootAuthorized?: (_request: unknown, rootId: string) => boolean; sessions?: RuleSessionStore } = {},
+  options: { rules?: RuleRepository; sync?: RuleSyncService; isRuleSessionAuthorized?: () => boolean; isRuleRootAuthorized?: (_request: unknown, rootId: string) => boolean; sessions?: RuleSessionStore; homeDirectory?: string; claudeConfigDirectory?: string; afterCandidateInspectionForTests?: (candidatePath: string) => void | Promise<void> } = {},
 ): Promise<void> {
   const connector = createConnectorServer({
     port: 0,
@@ -697,4 +697,231 @@ test("sync uses bootstrap issued session identity and root authorization", async
       await connector.close();
     }
   });
+});
+
+async function withSuggestedRoots(run: (baseUrl: string, rules: RuleRepository, home: string) => Promise<void>, sessions = new RuleSessionStore("bootstrap-123")): Promise<void> {
+  const home = await mkdtemp(path.join(tmpdir(), "skillstudio-suggested-home-"));
+  const rules = new RuleRepository();
+  try {
+    for (const directory of [".claude", ".codex", ".agents"]) await mkdir(path.join(home, directory));
+    await mkdir(path.join(home, ".claude", "rules"));
+    await writeFile(path.join(home, ".claude", "rules", "security.md"), "# Security\nKeep secrets private.");
+    await writeFile(path.join(home, ".claude", "AGENTS.md"), "must not appear in Claude profile");
+    await writeFile(path.join(home, ".codex", "AGENTS.md"), "# Codex rules");
+    await withConnector((baseUrl) => run(baseUrl, rules, home), { rules, sessions, homeDirectory: home, claudeConfigDirectory: "" });
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+}
+
+const suggestionLookup = (baseUrl: string, token = "bootstrap-123") => fetch(`${baseUrl}/api/root-suggestions`, {
+  method: "POST", headers: { Authorization: `Bearer ${token}` },
+});
+
+const pairSuggestedRoots = (baseUrl: string, body: unknown) => fetch(`${baseUrl}/api/bootstrap`, {
+  method: "POST", headers: { Authorization: "Bearer bootstrap-123", "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
+
+test("test_root_suggestions_require_unused_bootstrap_token", async () => {
+  await withSuggestedRoots(async (baseUrl, rules, home) => {
+    assert.equal((await fetch(`${baseUrl}/api/root-suggestions`, { method: "POST" })).status, 401);
+    assert.equal((await suggestionLookup(baseUrl, "wrong-token")).status, 401);
+    const response = await suggestionLookup(baseUrl);
+    assert.equal(response.status, 200);
+    assertSafeJsonHeaders(response);
+    const candidates = (await response.json() as { data: RuleRootSuggestion[] }).data;
+    assert.deepEqual(candidates.map(({ id }) => id), ["claude-config", "codex-config", "agent-skills"]);
+    assert.ok(candidates.every(({ available }) => available));
+    assert.equal(rules.listRoots().length, 0);
+    assert.equal((await pairSuggestedRoots(baseUrl, { roots: [path.join(home, ".codex")] })).status, 201);
+    assert.equal((await suggestionLookup(baseUrl)).status, 401);
+  });
+  let now = 0;
+  const sessions = new RuleSessionStore("bootstrap-123", { now: () => now });
+  now = 60_000;
+  await withSuggestedRoots(async (baseUrl) => { assert.equal((await suggestionLookup(baseUrl)).status, 401); }, sessions);
+});
+
+test("test_root_suggestion_lookup_does_not_consume_token", async () => {
+  await withSuggestedRoots(async (baseUrl) => {
+    assert.equal((await suggestionLookup(baseUrl)).status, 200);
+    assert.equal((await suggestionLookup(baseUrl)).status, 200);
+    assert.equal((await pairSuggestedRoots(baseUrl, { roots: [], suggestionIds: ["claude-config"] })).status, 201);
+  });
+});
+
+test("test_bootstrap_registers_only_selected_suggestion_ids", async () => {
+  await withSuggestedRoots(async (baseUrl, rules, home) => {
+    const response = await pairSuggestedRoots(baseUrl, { roots: [], suggestionIds: ["claude-config"] });
+    assert.equal(response.status, 201);
+    const data = (await response.json() as { data: { sessionToken: string; roots: { id: string; path: string }[] } }).data;
+    assert.deepEqual(data.roots.map(({ path: rootPath }) => rootPath), [await realpath(path.join(home, ".claude"))]);
+    assert.deepEqual(rules.listRules().map(({ relativePath }) => relativePath), ["rules/security.md"]);
+    const listed = await fetch(`${baseUrl}/api/rules`, { headers: { Authorization: `Bearer ${data.sessionToken}` } });
+    assert.equal(listed.status, 200);
+    assert.equal((await listed.json() as { data: RuleSummary[] }).data.length, 1);
+  });
+});
+
+test("test_bootstrap_rejects_unknown_or_duplicate_suggestion_ids_atomically", async () => {
+  await withSuggestedRoots(async (baseUrl, rules, home) => {
+    for (const suggestionIds of [["claude-config", "unknown"], ["claude-config", "claude-config"]]) {
+      assert.equal((await pairSuggestedRoots(baseUrl, { roots: [path.join(home, ".codex")], suggestionIds })).status, 400);
+      assert.deepEqual(rules.listRoots(), []);
+    }
+    assert.equal((await pairSuggestedRoots(baseUrl, { roots: [], suggestionIds: ["codex-config"] })).status, 201);
+  });
+});
+
+test("test_bootstrap_rolls_back_when_suggestion_root_disappears", async () => {
+  await withSuggestedRoots(async (baseUrl, rules, home) => {
+    assert.equal((await suggestionLookup(baseUrl)).status, 200);
+    await rm(path.join(home, ".codex"), { recursive: true });
+    assert.equal((await pairSuggestedRoots(baseUrl, { roots: [], suggestionIds: ["claude-config", "codex-config"] })).status, 400);
+    assert.deepEqual(rules.listRoots(), []);
+    assert.deepEqual(rules.listRules(), []);
+    assert.equal((await pairSuggestedRoots(baseUrl, { roots: [], suggestionIds: ["claude-config"] })).status, 201);
+  });
+});
+
+test("bootstrap deduplicates canonical paths with the selected profile taking priority", async () => {
+  await withSuggestedRoots(async (baseUrl, rules, home) => {
+    const claude = path.join(home, ".claude");
+    assert.equal((await pairSuggestedRoots(baseUrl, { roots: [claude, `${claude}${path.sep}.`], suggestionIds: ["claude-config"] })).status, 201);
+    assert.equal(rules.listRoots().length, 1);
+    assert.deepEqual(rules.listRules().map(({ relativePath }) => relativePath), ["rules/security.md"]);
+  });
+});
+
+test("bootstrap rejects malformed or empty authorization requests and path overrides", async () => {
+  await withSuggestedRoots(async (baseUrl, rules, home) => {
+    for (const body of [
+      { roots: [] }, { roots: [], suggestionIds: [] }, { roots: [], suggestionIds: "claude-config" },
+      { roots: [], suggestionIds: [1] }, { roots: [1] }, { suggestionIds: ["claude-config"] },
+      { roots: [], suggestionIds: ["claude-config"], path: home }, { roots: ["."] },
+    ]) {
+      assert.equal((await pairSuggestedRoots(baseUrl, body)).status, 400);
+      assert.deepEqual(rules.listRoots(), []);
+    }
+  });
+});
+
+test("bootstrap reports overlapping roots safely and rolls back selected candidates", async () => {
+  await withSuggestedRoots(async (baseUrl, rules, home) => {
+    const response = await pairSuggestedRoots(baseUrl, { roots: [home], suggestionIds: ["claude-config"] });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), {
+      code: "INVALID_REQUEST", message: "授权目录重复或相互包含，请选择父目录或子目录中的一个", requestId: "request-123",
+    });
+    assert.deepEqual(rules.listRoots(), []);
+    assert.equal((await pairSuggestedRoots(baseUrl, { roots: [home] })).status, 201);
+  });
+});
+
+test("bootstrap rolls back earlier roots and the currently failing scan", async () => {
+  await withRuleRoot(async (firstRoot) => withRuleRoot(async (failingRoot) => {
+    class FailingScanRepository extends RuleRepository {
+      override async scan(rootId: string) {
+        const scan = await super.scan(rootId);
+        if (scan.root.path === failingRoot) throw new Error("scan failed with private details");
+        return scan;
+      }
+    }
+    const rules = new FailingScanRepository();
+    await withConnector(async (baseUrl) => {
+      const response = await pairSuggestedRoots(baseUrl, { roots: [firstRoot, failingRoot] });
+      assert.equal(response.status, 400);
+      assert.deepEqual(await response.json(), { code: "INVALID_REQUEST", message: "The rule query is invalid.", requestId: "request-123" });
+      assert.deepEqual(rules.listRoots(), []);
+      assert.deepEqual(rules.listRules(), []);
+      assert.equal((await pairSuggestedRoots(baseUrl, { roots: [firstRoot] })).status, 201);
+    }, { rules, sessions: new RuleSessionStore("bootstrap-123") });
+  }));
+});
+
+test("bootstrap rolls back selected candidates on unreadable root entries and retries the same token", async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), "skillstudio-unreadable-candidate-"));
+  t.after(async () => rm(home, { recursive: true, force: true }));
+  const claude = path.join(home, ".claude");
+  const codex = path.join(home, ".codex");
+  await mkdir(claude);
+  await mkdir(codex);
+  await writeFile(path.join(claude, "CLAUDE.md"), "# Claude rules");
+  await writeFile(path.join(codex, "AGENTS.md"), "# Codex rules");
+  const canonicalCodex = await realpath(codex);
+  let failRead = true;
+  let earlierRuleId: string | undefined;
+  const rules = new RuleRepository({ beforeReadDirectoryForTests: (directory) => {
+    if (directory === canonicalCodex && failRead) {
+      assert.equal(rules.listRoots().length, 2);
+      assert.equal(rules.listRules().length, 1);
+      earlierRuleId = rules.listRules()[0]!.id;
+      throw new Error("injected root readdir failure with private details");
+    }
+  } });
+  await withConnector(async (baseUrl) => {
+    const body = { roots: [], suggestionIds: ["claude-config", "codex-config"] };
+    const failed = await pairSuggestedRoots(baseUrl, body);
+    assert.equal(failed.status, 400);
+    assert.deepEqual(await failed.json(), { code: "INVALID_REQUEST", message: "The rule query is invalid.", requestId: "request-123" });
+    assert.ok(earlierRuleId);
+    assert.deepEqual(rules.listRoots(), []);
+    assert.deepEqual(rules.listRules(), []);
+    await assert.rejects(rules.getRule(earlierRuleId),
+      (error: unknown) => error instanceof RuleRepositoryError && error.code === "NOT_FOUND");
+    assert.equal((await suggestionLookup(baseUrl)).status, 200);
+    failRead = false;
+    const retried = await pairSuggestedRoots(baseUrl, body);
+    assert.equal(retried.status, 201);
+    const data = (await retried.json() as { data: { sessionToken: string; roots: { id: string }[] } }).data;
+    assert.equal(data.roots.length, 2);
+    assert.equal(rules.listRoots().length, 2);
+    assert.equal(rules.listRules().length, 2);
+    const sessionRules = await fetch(`${baseUrl}/api/rules`, { headers: { Authorization: `Bearer ${data.sessionToken}` } });
+    assert.equal(sessionRules.status, 200);
+    assert.equal((await sessionRules.json() as { data: RuleSummary[] }).data.length, 2);
+    assert.equal((await pairSuggestedRoots(baseUrl, body)).status, 401);
+  }, { rules, sessions: new RuleSessionStore("bootstrap-123"), homeDirectory: home, claudeConfigDirectory: "" });
+});
+
+test("bootstrap rejects candidate replacement after inspection without reading or authorizing the link target", async () => {
+  const home = await mkdtemp(path.join(tmpdir(), "skillstudio-candidate-swap-"));
+  const target = await mkdtemp(path.join(tmpdir(), "skillstudio-unselected-target-"));
+  const claude = path.join(home, ".claude");
+  const codex = path.join(home, ".codex");
+  await mkdir(claude);
+  await mkdir(codex);
+  await writeFile(path.join(target, "AGENTS.md"), "private unselected rule");
+  let reads = 0;
+  let replaced = false;
+  class ReplacingRepository extends RuleRepository {
+    override async addRoot(inputPath: string, profile: Parameters<RuleRepository["addRoot"]>[1] = "project") {
+      if (profile === "codex-user") assert.equal(inputPath, codex);
+      return super.addRoot(inputPath, profile);
+    }
+  }
+  const rules = new ReplacingRepository({ beforeSecureOpenForTests: () => { reads += 1; } });
+  try {
+    await withConnector(async (baseUrl) => {
+      const response = await pairSuggestedRoots(baseUrl, { roots: [], suggestionIds: ["claude-config", "codex-config"] });
+      assert.equal(response.status, 400);
+      assert.equal(replaced, true);
+      assert.equal(reads, 0);
+      assert.deepEqual(rules.listRoots(), []);
+      assert.deepEqual(rules.listRules(), []);
+      assert.equal((await pairSuggestedRoots(baseUrl, { roots: [], suggestionIds: ["claude-config"] })).status, 201);
+    }, {
+      rules, sessions: new RuleSessionStore("bootstrap-123"), homeDirectory: home, claudeConfigDirectory: "",
+      afterCandidateInspectionForTests: async (candidatePath) => {
+        if (candidatePath !== codex || replaced) return;
+        replaced = true;
+        await rename(codex, `${codex}-original`);
+        await symlink(target, codex, "junction");
+      },
+    });
+  } finally {
+    await rm(home, { recursive: true, force: true });
+    await rm(target, { recursive: true, force: true });
+  }
 });

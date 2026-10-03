@@ -55,22 +55,22 @@ export function listToolAdapters(): ToolAdapterReport[] {
       schemaVersion: CONTRACT_SCHEMA_VERSION,
       id: "claude-code",
       displayName: "Claude Code",
-      summary: "覆盖主要 CLAUDE.md 与 SKILL.md 文件；.claude/rules 下的任意命名规则文件尚未进入扫描索引。",
+      summary: "发现授权项目和用户配置中的 CLAUDE.md、SKILL.md 与直接 rules 目录下的自定义 Markdown 规则；不验证宿主加载。",
       status: "partial",
       supportedFormats: ["claude", "skill"],
       locations: [
         { scope: "repository", pattern: "CLAUDE.md、.claude/CLAUDE.md", purpose: "项目级指令" },
-        { scope: "repository", pattern: ".claude/rules/*.md", purpose: "项目规则（当前扫描器尚不索引任意文件名）" },
+        { scope: "repository", pattern: ".claude/rules/*.md", purpose: "直接子文件，可保留自定义文件名；不递归发现任意 Markdown" },
         { scope: "repository", pattern: ".claude/skills/<name>/SKILL.md", purpose: "项目 Skills" },
-        { scope: "user", pattern: "~/.claude/CLAUDE.md、~/.claude/rules/*.md、~/.claude/skills/<name>/SKILL.md", purpose: "用户级配置；须显式加入授权根目录才会被 SkillStudio 扫描" },
+        { scope: "user", pattern: "<Claude 配置根>/CLAUDE.md、<Claude 配置根>/rules/*.md、<Claude 配置根>/skills/**/SKILL.md", purpose: "候选为 CLAUDE_CONFIG_DIR 或 ~/.claude；须显式选择授权，rules 仅限直接子文件" },
       ],
       capabilities: [
-        capability("discovery", "partial", "授权目录内可发现 CLAUDE.md 与 SKILL.md；任意 .claude/rules/*.md 文件名及未授权用户目录不在当前发现范围。", [
+        capability("discovery", "supported", "授权项目根支持 .claude/rules/*.md；显式选择 Claude 用户配置候选后支持 CLAUDE.md、rules/*.md、skills/**/SKILL.md。自定义规则只限 rules 直接子文件，.md 扩展名大小写不敏感；候选查询不自动授权。", [
           documentation("Claude Code 使用项目/用户 CLAUDE.md、rules、skills 等本地配置位置。", "Claude Code 官方目录文档", claudeDirectoryDocs),
-          { kind: "implementation", claim: "当前扫描器按 CLAUDE.md、AGENTS.md、SKILL.md 文件名建立索引。", source: "本地规则格式识别实现" },
+          { kind: "implementation", claim: "候选由 CLAUDE_CONFIG_DIR 或 ~/.claude 解析；扫描器按授权根类型识别项目 .claude/rules/*.md 与用户配置 rules/*.md，保留实际文件名且拒绝更深层任意 Markdown。", source: "root-suggestions.ts 与 formats.ts / RuleRepository" },
         ]),
-        capability("read", "supported", "已索引的 CLAUDE.md 与 SKILL.md 可读取；未索引的 rules 文件暂不可读取。", implementationEvidence),
-        capability("write", "supported", "可显式创建或保存当前支持格式的规则文件；不覆盖既有文件，并对外部变更启用冲突保护。", implementationEvidence),
+        capability("read", "supported", "可读取授权范围内已索引的 CLAUDE.md、SKILL.md 与自定义 rules/*.md。", implementationEvidence),
+        capability("write", "supported", "可显式保存已发现的自定义规则并保护版本冲突；新建及同步目标只用固定文件名，不覆盖新建时已有目标。", implementationEvidence),
         capability("loadVerification", "unsupported", "当前不启动 Claude Code，也不验证某个会话实际加载了哪些规则。", noLoadEvidence),
       ],
     },
@@ -83,12 +83,13 @@ export function listToolAdapters(): ToolAdapterReport[] {
       supportedFormats: ["skill"],
       locations: [
         { scope: "repository", pattern: "<授权根目录>/**/SKILL.md", purpose: "Skill 说明与指令" },
+        { scope: "user", pattern: "~/.agents/skills/**/SKILL.md、<Claude 配置根>/skills/**/SKILL.md", purpose: "标准用户级目录可通过候选显式授权加入" },
         { scope: "not_configured", pattern: "由宿主或插件管理的 Skill 目录", purpose: "具体安装路径因宿主和分发方式而异" },
       ],
       capabilities: [
-        capability("discovery", "supported", "扫描授权根目录内的 SKILL.md；对具体宿主安装路径的自动定位尚未实现。", [
+        capability("discovery", "supported", "扫描授权项目根内的 SKILL.md；标准用户级 .agents 与 Claude 配置目录可通过候选显式授权，发现 skills/**/SKILL.md。", [
           documentation("标准 Skill 是包含必需 SKILL.md 文件的目录，亦可含可选资源。", "OpenAI Build skills 文档", skillDocs),
-          { kind: "implementation", claim: "规则扫描器按 SKILL.md 文件名发现规则文档。", source: "本地规则格式识别实现" },
+          { kind: "implementation", claim: "规则扫描器按 SKILL.md 文件名发现规则文档；用户级 .agents 与 Claude 配置候选显式授权后只发现各自 skills/**/SKILL.md。", source: "root-suggestions.ts 与 formats.ts / RuleRepository" },
         ]),
         capability("read", "supported", "可读取授权范围内已发现的 SKILL.md。", implementationEvidence),
         capability("write", "supported", "可显式创建或保存 SKILL.md；不代表已安装到任一具体宿主的 Skill 目录。", implementationEvidence),
@@ -99,20 +100,20 @@ export function listToolAdapters(): ToolAdapterReport[] {
       schemaVersion: CONTRACT_SCHEMA_VERSION,
       id: "codex",
       displayName: "Codex",
-      summary: "有 AGENTS.md 与本地 Skills 位置的官方文档依据；当前只扫描用户登记的根目录，不自动探测 Codex 配置目录。",
+      summary: "提供 .codex 与 .agents 用户目录候选，显式授权后发现全局 AGENTS.md 和 Skills；不验证宿主加载。",
       status: "partial",
       supportedFormats: ["agents", "skill"],
       locations: [
-        { scope: "user", pattern: "~/.codex/AGENTS.md", purpose: "全局指令" },
+        { scope: "user", pattern: "~/.codex/AGENTS.md", purpose: ".codex 候选显式授权后的根级全局指令" },
         { scope: "repository", pattern: "<仓库路径>/**/AGENTS.md", purpose: "仓库至当前目录的指令链" },
         { scope: "repository", pattern: "<仓库路径>/.agents/skills/<name>/SKILL.md", purpose: "仓库级 Skills" },
-        { scope: "user", pattern: "~/.agents/skills/<name>/SKILL.md", purpose: "用户级 Skills" },
+        { scope: "user", pattern: "~/.agents/skills/**/SKILL.md", purpose: ".agents 候选显式授权后的用户级 Skills" },
       ],
       capabilities: [
-        capability("discovery", "partial", "授权根目录内可发现 AGENTS.md 和 SKILL.md；尚未自动定位用户级 Codex 指令或 Skill 目录。", [
+        capability("discovery", "supported", "授权项目根可发现 AGENTS.md 和 SKILL.md；显式选择 ~/.codex 候选后只发现根级 AGENTS.md，选择 ~/.agents 候选后只发现 skills/**/SKILL.md。候选查询不自动授权。", [
           documentation("Codex 的指令由全局 AGENTS.md 与仓库目录链构成。", "Codex AGENTS.md 官方文档", codexDocs),
           documentation("Codex 本地 Skills 可放在仓库及用户级 .agents/skills 目录。", "OpenAI Build skills 文档", skillDocs),
-          { kind: "implementation", claim: "Connector 只扫描用户显式登记的根目录。", source: "本地规则仓库实现" },
+          { kind: "implementation", claim: "Connector 提供 ~/.codex 与 ~/.agents 候选；按已授权候选根类型仅索引 .codex/AGENTS.md 与 .agents/skills/**/SKILL.md，未选候选不扫描。", source: "root-suggestions.ts 与 formats.ts / RuleRepository" },
         ]),
         capability("read", "supported", "可读取登记根目录中已发现的 AGENTS.md 与 SKILL.md。", implementationEvidence),
         capability("write", "supported", "可在授权范围内显式创建或保存支持的文件格式。", implementationEvidence),

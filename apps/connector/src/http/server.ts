@@ -1,6 +1,9 @@
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
+import { realpath } from "node:fs/promises";
+import { homedir } from "node:os";
+import path from "node:path";
 
 import { createEnvelope, type CreateRuleRequest, type CreateSyncPreviewRequest, type HarnessReport, type RuleFormat, type UpdateRuleRequest } from "@skillstudio/contracts";
 
@@ -12,6 +15,8 @@ import { RuleSessionStore } from "../auth/sessions.js";
 import { listToolAdapters } from "../adapters/registry.js";
 import { RuleRepository, RuleRepositoryError } from "../rules/repository.js";
 import { RuleSyncService, RuleSyncServiceError } from "../sync/service.js";
+import { inspectRootSuggestions, resolveRootSuggestionPaths, type RootSuggestionCandidate } from "../rules/root-suggestions.js";
+import type { RuleRootDiscoveryProfile } from "../rules/formats.js";
 
 const LOOPBACK_ADDRESS = "127.0.0.1";
 const JSON_HEADERS = {
@@ -22,6 +27,7 @@ const JSON_HEADERS = {
 
 interface ConnectorServerOptions {
   port: number;
+  host?: string;
   requestId?: () => string;
   discoverHarnesses?: () => Promise<HarnessReport[]>;
   harnesses?: HarnessesService;
@@ -31,6 +37,10 @@ interface ConnectorServerOptions {
   isRuleRootAuthorized?: (request: IncomingMessage, rootId: string) => boolean;
   sessions?: RuleSessionStore;
   bootstrapToken?: string;
+  homeDirectory?: string;
+  claudeConfigDirectory?: string;
+  /** Test seam after candidate metadata inspection, before canonical deduplication. */
+  afterCandidateInspectionForTests?: (candidatePath: string) => void | Promise<void>;
 }
 
 export interface ConnectorServer {
@@ -77,12 +87,14 @@ function parseRuleQuery(searchParams: URLSearchParams): { query?: string; format
   };
 }
 
-function isBootstrapRequest(value: unknown): value is { roots: string[] } {
-  return typeof value === "object"
-    && value !== null
-    && "roots" in value
-    && Array.isArray((value as { roots?: unknown }).roots)
-    && (value as { roots: unknown[] }).roots.every((root) => typeof root === "string");
+function isBootstrapRequest(value: unknown): value is { roots: string[]; suggestionIds?: string[] } {
+  return isRecord(value)
+    && Object.keys(value).every((key) => key === "roots" || key === "suggestionIds")
+    && Array.isArray(value.roots)
+    && value.roots.every((root) => typeof root === "string" && root.trim() !== "" && path.isAbsolute(root.trim()))
+    && (value.suggestionIds === undefined || (Array.isArray(value.suggestionIds)
+      && value.suggestionIds.every((id) => typeof id === "string")))
+    && value.roots.length + (Array.isArray(value.suggestionIds) ? value.suggestionIds.length : 0) > 0;
 }
 
 async function readJsonBody(request: IncomingMessage, maxBytes = 64 * 1024): Promise<unknown> {
@@ -186,14 +198,44 @@ async function rollbackRoots(rules: RuleRepository, rootIds: string[]): Promise<
   await Promise.allSettled(rootIds.map((id) => rules.removeRoot(id)));
 }
 
-async function addBootstrapRoots(rules: RuleRepository, paths: string[]): Promise<{ scans: Awaited<ReturnType<RuleRepository["addRoot"]>>[]; rootIds: string[] }> {
+const SUGGESTION_PROFILES: Record<RootSuggestionCandidate["id"], RuleRootDiscoveryProfile> = {
+  "claude-config": "claude-user", "codex-config": "codex-user", "agent-skills": "agent-skills-user",
+};
+
+async function addBootstrapRoots(
+  rules: RuleRepository, paths: string[], suggestionIds: string[], suggestions: RootSuggestionCandidate[],
+  afterCandidateInspection?: ConnectorServerOptions["afterCandidateInspectionForTests"],
+): Promise<{ scans: Awaited<ReturnType<RuleRepository["addRoot"]>>[]; rootIds: string[] }> {
+  if (new Set(suggestionIds).size !== suggestionIds.length) throw new Error("duplicate suggestion selection");
+  const selected: RootSuggestionCandidate[] = [];
+  for (const id of suggestionIds) {
+    const candidate = suggestions.find((suggestion) => suggestion.id === id);
+    if (candidate === undefined) throw new Error("unknown suggestion selection");
+    selected.push(candidate);
+  }
+  const entries = [
+    ...selected.map((candidate) => ({ path: candidate.path, profile: SUGGESTION_PROFILES[candidate.id], candidate })),
+    ...paths.map((rootPath) => ({ path: rootPath.trim(), profile: "project" as const, candidate: undefined })),
+  ];
   const addedRootIds: string[] = [];
   try {
     const scans = [];
-    for (const path of paths) {
-      const scan = await rules.addRoot(path);
+    const seen = new Set<string>();
+    for (const entry of entries) {
+      if (entry.candidate !== undefined && !(await inspectRootSuggestions([entry.candidate]))[0]!.available) {
+        throw new Error("suggestion unavailable");
+      }
+      if (entry.candidate !== undefined) await afterCandidateInspection?.(entry.path);
+      // Unavailable manual paths still pass through the repository's validation.
+      const canonical = await realpath(entry.path).catch(() => entry.path);
+      const key = process.platform === "win32" ? canonical.toLowerCase() : canonical;
+      if (seen.has(key)) continue;
+      // Keep the selected pathname available to the repository's leaf/identity
+      // validation; passing only realpath would conceal a replacement link.
+      const scan = await rules.addRoot(entry.candidate === undefined ? canonical : entry.path, entry.profile);
       addedRootIds.push(scan.root.id);
       scans.push(scan);
+      seen.add(process.platform === "win32" ? scan.root.path.toLowerCase() : scan.root.path);
     }
     return { scans, rootIds: addedRootIds };
   } catch (error) {
@@ -209,6 +251,7 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
   });
   const rules = options.rules ?? new RuleRepository();
   const sessions = options.sessions ?? new RuleSessionStore(options.bootstrapToken);
+  const suggestions = resolveRootSuggestionPaths(options.homeDirectory ?? homedir(), options.claudeConfigDirectory ?? process.env.CLAUDE_CONFIG_DIR);
   const sync = options.sync ?? new RuleSyncService(rules);
   const isRuleSessionAuthorized = options.isRuleSessionAuthorized ?? ((request) => sessions.isAuthorized(request));
   const isRuleRootAuthorized = options.isRuleRootAuthorized ?? ((request, rootId) => sessions.isAuthorizedForRoot(request, rootId));
@@ -216,6 +259,12 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
     const id = requestId();
     const url = new URL(request.url ?? "/", `http://${LOOPBACK_ADDRESS}`);
     const { pathname } = url;
+
+    if (pathname === "/api/root-suggestions" && request.method === "POST") {
+      if (!sessions.canBootstrap(request)) { writeJson(response, 401, unauthorized(id)); return; }
+      writeJson(response, 200, createEnvelope(id, await inspectRootSuggestions(suggestions)));
+      return;
+    }
 
     if (pathname === "/api/bootstrap" && request.method === "POST") {
       const reservation = sessions.reserveBootstrap(request);
@@ -230,7 +279,7 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
           sessions.abortBootstrap(reservation);
           return;
         }
-        const registration = await addBootstrapRoots(rules, body.roots);
+        const registration = await addBootstrapRoots(rules, body.roots, body.suggestionIds ?? [], suggestions, options.afterCandidateInspectionForTests);
         const sessionToken = sessions.commitBootstrap(reservation, registration.rootIds);
         if (sessionToken === null) {
           await rollbackRoots(rules, registration.rootIds);
@@ -239,9 +288,12 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
           return;
         }
         writeJson(response, 201, createEnvelope(id, { sessionToken, roots: registration.scans.map((scan) => scan.root) }));
-      } catch {
+      } catch (error) {
         sessions.abortBootstrap(reservation);
-        writeJson(response, 400, invalidRuleQuery(id));
+        writeJson(response, 400, error instanceof RuleRepositoryError && error.code === "INVALID_REQUEST"
+          && error.message === "该目录与已登记的根目录重复或重叠。"
+          ? { code: "INVALID_REQUEST", message: "授权目录重复或相互包含，请选择父目录或子目录中的一个", requestId: id }
+          : invalidRuleQuery(id));
       }
       return;
     }
@@ -448,7 +500,7 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
   });
 
   return {
-    listen: () => listen(server, options.port),
+    listen: () => listen(server, options.port, options.host ?? LOOPBACK_ADDRESS),
     close: () => close(server),
     address: () => {
       const address = server.address();
@@ -460,7 +512,7 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
   };
 }
 
-function listen(server: Server, port: number): Promise<number> {
+function listen(server: Server, port: number, host: string): Promise<number> {
   return new Promise((resolve, reject) => {
     const fail = (error: Error): void => {
       server.off("listening", ready);
@@ -478,7 +530,7 @@ function listen(server: Server, port: number): Promise<number> {
 
     server.once("error", fail);
     server.once("listening", ready);
-    server.listen({ host: LOOPBACK_ADDRESS, port });
+    server.listen({ host, port });
   });
 }
 

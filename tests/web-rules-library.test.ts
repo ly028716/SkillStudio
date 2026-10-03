@@ -41,6 +41,45 @@ const rules: RuleSummary[] = [
   },
 ];
 
+const rootSuggestions = [
+  { schemaVersion: "2026-09-10", id: "claude-config", host: "claude-code", path: "/home/.claude", purpose: "Claude rules", available: true },
+  { schemaVersion: "2026-09-10", id: "codex-config", host: "codex", path: "/home/.codex", purpose: "Codex instructions", available: true },
+  { schemaVersion: "2026-09-10", id: "agent-skills", host: "codex", path: "/home/.agents", purpose: "Codex skills", available: false },
+] satisfies import("@skillstudio/contracts").RuleRootSuggestion[];
+
+test("test_pairing_root_suggestions_start_unselected", () => {
+  const markup = renderToStaticMarkup(createElement(library.PairingRootSuggestions, { suggestions: rootSuggestions, selectedIds: [], onToggle: () => undefined }));
+  assert.equal((markup.match(/type="checkbox"/g) ?? []).length, 3);
+  assert.doesNotMatch(markup, /checked=""/);
+  assert.equal((markup.match(/disabled=""/g) ?? []).length, 1);
+  assert.match(markup, /Claude Code/);
+  assert.match(markup, /Codex/);
+  assert.match(markup, /目录不可用/);
+  assert.match(markup, /\/home\/\.claude/);
+  const selected = renderToStaticMarkup(createElement(library.PairingRootSuggestions, { suggestions: rootSuggestions, selectedIds: ["codex-config"], onToggle: () => undefined }));
+  assert.equal((selected.match(/checked=""/g) ?? []).length, 1);
+});
+
+test("test_pairing_registers_only_selected_roots", async () => {
+  let submitted: unknown;
+  const api = { bootstrap: async (...args: unknown[]) => { submitted = args; return []; }, getRules: async () => rules } as unknown as ConnectorSessionClient;
+  await library.pairAndLoadRules(api, "token", ["/project"], ["codex-config"]);
+  assert.deepEqual(submitted, ["token", ["/project"], ["codex-config"]]);
+  assert.equal(library.canPairRules("token", "", ["codex-config"]), true);
+  assert.equal(library.canPairRules("token", "", []), false);
+  assert.equal(library.canPairRules(" ", "/project", []), false);
+  await library.pairAndLoadRules(api, "token", [], ["codex-config"]);
+  assert.deepEqual(submitted, ["token", [], ["codex-config"]]);
+});
+
+test("test_pairing_surfaces_overlapping_root_error", async () => {
+  const api = createConnectorSessionClient(async () => Response.json({ code: "INVALID_REQUEST", message: "授权目录重复或相互包含，请选择父目录或子目录中的一个" }, { status: 400 }), "");
+  await assert.rejects(library.pairAndLoadRules(api, "token", ["/home"], ["codex-config"]), (error) => {
+    assert.match(library.pairingErrorMessage(error), /父目录或子目录/);
+    return true;
+  });
+});
+
 test("filterRules combines keyword, root, and format without inspecting document content", () => {
   const filterRules = (library as Record<string, unknown>).filterRules;
   assert.equal(typeof filterRules, "function", "expected filterRules to be exported");

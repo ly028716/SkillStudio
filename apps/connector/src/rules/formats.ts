@@ -5,6 +5,8 @@ export interface RuleContentSummary {
   summary: string;
 }
 
+export type RuleRootDiscoveryProfile = "project" | "claude-user" | "codex-user" | "agent-skills-user";
+
 const FORMAT_BY_FILE_NAME: Readonly<Record<string, RuleFormat>> = {
   "SKILL.md": "skill",
   "CLAUDE.md": "claude",
@@ -17,9 +19,19 @@ const TOOL_STATUS_BY_FORMAT: Readonly<Record<RuleFormat, RuleToolStatus>> = {
   agents: "generic",
 };
 
-/** Returns a supported format only for its exact, first-release file name. */
-export function classifyRuleFile(fileName: string): RuleFormat | null {
-  return FORMAT_BY_FILE_NAME[fileName] ?? null;
+/** Classifies a disk basename in the supported locations of its authorized root. */
+export function classifyRuleFile(fileName: string, relativePath: string, profile: RuleRootDiscoveryProfile): RuleFormat | null {
+  const segments = relativePath.split("/");
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..") || segments.at(-1) !== fileName) return null;
+  const claudeRulesDirectory = profile === "project" ? ".claude/rules/" : profile === "claude-user" ? "rules/" : null;
+  if (claudeRulesDirectory !== null && relativePath === `${claudeRulesDirectory}${fileName}` && /\.md$/i.test(fileName)) {
+    return "claude";
+  }
+  if (profile === "project") return FORMAT_BY_FILE_NAME[fileName] ?? null;
+  if (profile === "claude-user" && relativePath === "CLAUDE.md") return "claude";
+  if (profile === "codex-user" && relativePath === "AGENTS.md") return "agents";
+  if ((profile === "claude-user" || profile === "agent-skills-user") && segments[0] === "skills" && segments.length >= 2 && fileName === "SKILL.md") return "skill";
+  return null;
 }
 
 /** Describes path association discovered on disk; it does not imply tool loading. */

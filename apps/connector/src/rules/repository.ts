@@ -5,7 +5,7 @@ import path from "node:path";
 
 import { CONTRACT_SCHEMA_VERSION, type CreateRuleRequest, type RuleDetail, type RuleFormat, type RuleRoot, type RuleScanIssue, type RuleScanResult, type RuleSummary, type RuleWriteConflict, type UpdateRuleRequest } from "@skillstudio/contracts";
 
-import { classifyRuleFile, getRuleToolStatus, summarizeRuleContent } from "./formats.js";
+import { classifyRuleFile, getRuleToolStatus, summarizeRuleContent, type RuleRootDiscoveryProfile } from "./formats.js";
 
 const MAX_RULES = 10_000;
 const MAX_VISITED_ENTRIES = 50_000;
@@ -15,6 +15,7 @@ const SKIPPED_DIRECTORIES = new Set([".git", "node_modules"]);
 
 interface RootState {
   root: RuleRoot;
+  discoveryProfile: RuleRootDiscoveryProfile;
   rules: Map<string, RuleSummary>;
 }
 
@@ -30,6 +31,10 @@ export class RuleRepositoryError extends Error {
 }
 
 export interface RuleRepositoryOptions {
+  /** Test seam immediately before listing a validated directory's entries. */
+  beforeReadDirectoryForTests?: (directoryPath: string) => void | Promise<void>;
+  /** Test seam after the first candidate leaf check, before canonical resolution. */
+  afterRootLstatForTests?: (inputPath: string) => void | Promise<void>;
   /** Test seam that runs after path validation and immediately before secure open. */
   beforeSecureOpenForTests?: (filePath: string) => void | Promise<void>;
   /** Test seams around the final publish/replace operations. */
@@ -161,7 +166,7 @@ async function readRuleContent(root: string, filePath: string, beforeOpen?: Rule
   }
 }
 
-/** Read-only index for the first three supported local rule document formats. */
+/** Authorized local rule index with profile-specific discovery and safe editing. */
 export class RuleRepository {
   private readonly roots = new Map<string, RootState>();
   private readonly writes = new Map<string, Promise<void>>();
@@ -172,15 +177,35 @@ export class RuleRepository {
     return [...this.roots.values()].map(({ root }) => ({ ...root }));
   }
 
-  async addRoot(inputPath: string): Promise<RuleScanResult> {
+  async addRoot(inputPath: string, discoveryProfile: RuleRootDiscoveryProfile = "project"): Promise<RuleScanResult> {
+    if (!["project", "claude-user", "codex-user", "agent-skills-user"].includes(discoveryProfile)) {
+      throw new RuleRepositoryError("INVALID_REQUEST", "规则目录发现配置无效。");
+    }
     if (typeof inputPath !== "string" || inputPath.trim() === "" || !path.isAbsolute(inputPath)) {
       throw new RuleRepositoryError("INVALID_REQUEST", "请输入有效的绝对目录路径。");
     }
 
     let canonicalPath: string;
     try {
-      canonicalPath = await realpath(inputPath.trim());
-      if (!(await stat(canonicalPath)).isDirectory()) throw new Error("not a directory");
+      const selectedPath = inputPath.trim();
+      if (discoveryProfile === "project") {
+        canonicalPath = await realpath(selectedPath);
+        if (!(await stat(canonicalPath)).isDirectory()) throw new Error("not a directory");
+      } else {
+        const initial = await lstat(selectedPath);
+        if (!initial.isDirectory() || initial.isSymbolicLink()) throw new Error("not a real directory");
+        await this.options.afterRootLstatForTests?.(selectedPath);
+        canonicalPath = await realpath(selectedPath);
+        const canonicalIdentity = await lstat(canonicalPath);
+        const currentCanonical = await realpath(selectedPath);
+        const current = await lstat(selectedPath);
+        if (!canonicalIdentity.isDirectory() || canonicalIdentity.isSymbolicLink()
+          || !current.isDirectory() || current.isSymbolicLink()
+          || currentCanonical !== canonicalPath
+          || !sameFileIdentity(initial, canonicalIdentity) || !sameFileIdentity(initial, current)) {
+          throw new Error("candidate directory changed");
+        }
+      }
     } catch {
       throw new RuleRepositoryError("ROOT_UNAVAILABLE", "目录不存在或无法读取。");
     }
@@ -196,8 +221,19 @@ export class RuleRepository {
       id: randomUUID(),
       path: canonicalPath,
     };
-    this.roots.set(root.id, { root, rules: new Map() });
-    return this.scan(root.id);
+    this.roots.set(root.id, { root, discoveryProfile, rules: new Map() });
+    try {
+      const scan = await this.scan(root.id);
+      if (scan.issues.some(({ code, relativePath }) => code === "UNREADABLE_DIRECTORY" && relativePath === ".")) {
+        throw new RuleRepositoryError("ROOT_UNAVAILABLE", "目录不存在或无法读取。");
+      }
+      return scan;
+    } catch (error) {
+      // Initial discovery is part of registration; a failed scan must not
+      // retain an authorization that the caller never received an ID for.
+      this.roots.delete(root.id);
+      throw error;
+    }
   }
 
   async removeRoot(id: string): Promise<void> {
@@ -247,6 +283,7 @@ export class RuleRepository {
 
       let entries;
       try {
+        await this.options.beforeReadDirectoryForTests?.(canonicalDirectory);
         entries = await readdir(canonicalDirectory, { withFileTypes: true });
       } catch {
         issues.push(issue("UNREADABLE_DIRECTORY", "目录不可读取，已跳过。", currentRelativePath));
@@ -265,13 +302,14 @@ export class RuleRepository {
 
         if (entry.isDirectory()) {
           if (SKIPPED_DIRECTORIES.has(entry.name.toLocaleLowerCase())) continue;
+          if (!shouldVisitDirectory(normalizedRelativePath(state.root.path, entryPath), state.discoveryProfile)) continue;
           pending.push({ directory: entryPath, depth: current.depth + 1 });
           continue;
         }
 
-        const format = entry.isFile() ? classifyRuleFile(entry.name) : null;
-        if (format === null) continue;
         const relativePath = normalizedRelativePath(state.root.path, entryPath);
+        const format = entry.isFile() ? classifyRuleFile(entry.name, relativePath, state.discoveryProfile) : null;
+        if (format === null) continue;
         try {
           const read = await readRuleContent(state.root.path, entryPath, this.options.beforeSecureOpenForTests);
           const metadata = summarizeRuleContent(format, read.content, path.basename(path.dirname(read.canonicalFile)));
@@ -281,7 +319,7 @@ export class RuleRepository {
             id,
             rootId,
             relativePath,
-            fileName: entry.name as RuleSummary["fileName"],
+            fileName: entry.name,
             format,
             title: metadata.title,
             summary: metadata.summary,
@@ -325,13 +363,12 @@ export class RuleRepository {
         if (currentRoot !== state.root.path) {
           throw new RuleRepositoryError("PATH_OUTSIDE_ROOT", "规则文件已移动到授权目录之外。");
         }
+        const format = await assertRuleLocation(state, rule, filePath);
         const read = await readRuleContent(state.root.path, filePath, this.options.beforeSecureOpenForTests);
-        const format = classifyRuleFile(path.basename(read.canonicalFile));
-        if (format === null) throw new RuleRepositoryError("NOT_FOUND", "规则文件格式已不受支持，请重新扫描目录。");
         const metadata = summarizeRuleContent(format, read.content, path.basename(path.dirname(read.canonicalFile)));
         return {
           ...rule,
-          fileName: path.basename(read.canonicalFile) as RuleDetail["fileName"],
+          fileName: path.basename(read.canonicalFile),
           format,
           title: metadata.title,
           summary: metadata.summary,
@@ -355,6 +392,7 @@ export class RuleRepository {
     if (state === undefined) throw new RuleRepositoryError("NOT_FOUND", "找不到该规则根目录。");
 
     const segments = validateRelativeDirectory(relativeDirectory);
+    assertWriteTargetClassification(state, segments, format);
     const root = await assertRootAvailable(state.root.path);
     let directory = root;
     let missingParent = false;
@@ -401,6 +439,7 @@ export class RuleRepository {
     const state = this.roots.get(request.rootId);
     if (state === undefined) throw new RuleRepositoryError("NOT_FOUND", "找不到该规则根目录。");
     const segments = validateRelativeDirectory(request.relativeDirectory);
+    assertWriteTargetClassification(state, segments, request.format);
     const fileName = fileNameForFormat(request.format);
     const filePath = path.join(state.root.path, ...segments, fileName);
 
@@ -514,6 +553,7 @@ export class RuleRepository {
     if (state === undefined) throw new RuleRepositoryError("NOT_FOUND", "找不到该规则根目录。");
 
     const relativeDirectory = validateRelativeDirectory(request.relativeDirectory);
+    assertWriteTargetClassification(state, relativeDirectory, request.format);
     const root = await assertRootAvailable(state.root.path);
     let directory = root;
     for (const segment of relativeDirectory) {
@@ -578,6 +618,7 @@ export class RuleRepository {
     const filePath = path.join(state.root.path, ...initial.relativePath.split("/"));
     return this.withWriteLock(filePath, async () => {
       const root = await assertRootAvailable(state.root.path);
+      await assertRuleLocation(state, initial, filePath);
       const current = await readRuleContent(root, filePath, this.options.beforeSecureOpenForTests);
       const version = contentVersion(current.content);
       if (version !== request.baseVersion) {
@@ -605,6 +646,7 @@ export class RuleRepository {
         // replacement, so external edits made during the write are detected.
         await assertRootAvailable(root);
         await assertSafeDirectory(root, directory);
+        await assertRuleLocation(state, initial, filePath);
         const latest = await readRuleContent(root, filePath, this.options.beforeSecureOpenForTests);
         const latestVersion = contentVersion(latest.content);
         if (latestVersion !== request.baseVersion) {
@@ -621,10 +663,9 @@ export class RuleRepository {
         throw new RuleRepositoryError("ROOT_UNAVAILABLE", "规则文件保存失败，原文件保持不变。");
       }
 
+      const format = await assertRuleLocation(state, initial, filePath);
       const saved = await readRuleContent(root, filePath, this.options.beforeSecureOpenForTests);
-      const format = classifyRuleFile(path.basename(saved.canonicalFile));
-      if (format === null) throw new RuleRepositoryError("NOT_FOUND", "规则文件格式已不受支持，请重新扫描目录。");
-      const summary = summarize(initial.rootId, id, initial.relativePath, path.basename(saved.canonicalFile) as RuleSummary["fileName"], format, saved.content, path.dirname(saved.canonicalFile));
+      const summary = summarize(initial.rootId, id, initial.relativePath, path.basename(saved.canonicalFile), format, saved.content, path.dirname(saved.canonicalFile));
       state.rules.set(id, summary);
       return { ...summary, content: saved.content };
     });
@@ -644,6 +685,43 @@ export class RuleRepository {
       if (this.writes.get(key) === tail) this.writes.delete(key);
     }
   }
+}
+
+function shouldVisitDirectory(relativePath: string, profile: RuleRootDiscoveryProfile): boolean {
+  if (profile === "project") return true;
+  if (profile === "codex-user") return false;
+  return relativePath === "skills" || relativePath.startsWith("skills/") || (profile === "claude-user" && relativePath === "rules");
+}
+
+/** Fixed-name targets must retain their requested format in this discovery profile. */
+function assertWriteTargetClassification(state: RootState, directorySegments: string[], format: RuleFormat): void {
+  const fileName = fileNameForFormat(format);
+  const relativePath = [...directorySegments, fileName].join("/");
+  if (classifyRuleFile(fileName, relativePath, state.discoveryProfile) !== format) {
+    throw new RuleRepositoryError("INVALID_REQUEST", "目标位置不支持所选规则格式，请选择该授权根支持的目录和格式。");
+  }
+}
+
+/** Checks pathname metadata and classification before any content read or write. */
+async function assertRuleLocation(state: RootState, rule: RuleSummary, filePath: string): Promise<RuleFormat> {
+  let canonicalFile: string;
+  try {
+    canonicalFile = await realpath(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new RuleRepositoryError("NOT_FOUND", "规则文件已移动或更名，请重新扫描目录。");
+    }
+    throw error;
+  }
+  if (!isWithinRoot(state.root.path, canonicalFile)) {
+    throw new RuleRepositoryError("PATH_OUTSIDE_ROOT", "规则文件不在授权目录内。");
+  }
+  const relativePath = normalizedRelativePath(state.root.path, canonicalFile);
+  const format = classifyRuleFile(path.basename(canonicalFile), relativePath, state.discoveryProfile);
+  if (format === null || format !== rule.format) {
+    throw new RuleRepositoryError("NOT_FOUND", "规则文件位置或格式已不受支持，请重新扫描目录。");
+  }
+  return format;
 }
 
 function validateContent(content: unknown): asserts content is string {

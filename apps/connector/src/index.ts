@@ -25,6 +25,7 @@ const harnesses = createHarnessesService({
 });
 const connector = createConnectorServer({
   port,
+  host: process.env.SKILLSTUDIO_HOST ?? "127.0.0.1",
   harnesses,
   rules: new RuleRepository(),
   sessions: new RuleSessionStore(process.env.SKILLSTUDIO_BOOTSTRAP_TOKEN),

@@ -13,6 +13,38 @@ import { createConnectorServer } from "../apps/connector/src/http/server.js";
 
 const checkedAt = "2026-09-10T12:00:00.000Z";
 
+test("test_root_suggestions_send_bootstrap_token_and_validate_response", async () => {
+  const suggestion = { schemaVersion: "2026-09-10", id: "claude-config", host: "claude-code", path: "/home/.claude", purpose: "Claude rules", available: true };
+  let payload: unknown = [suggestion];
+  let schemaVersion = "2026-09-10";
+  const api = client.createConnectorSessionClient(async (url, init) => {
+    assert.equal(url, "http://127.0.0.1:3000/api/root-suggestions");
+    assert.equal(init?.method, "POST");
+    assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer bootstrap-token");
+    assert.equal(init?.body, undefined);
+    return Response.json({ schemaVersion, requestId: "suggestions", data: payload });
+  }, "http://127.0.0.1:3000");
+  assert.deepEqual(await api.getRootSuggestions("bootstrap-token"), [suggestion]);
+  assert.deepEqual(api.getRoots(), []);
+  for (const invalid of [{ schemaVersion: "wrong" }, { id: "unknown" }, { host: "unknown" }, { host: "codex" }, { path: 42 }, { purpose: null }, { available: "yes" }]) {
+    payload = [{ ...suggestion, ...invalid }];
+    await assert.rejects(api.getRootSuggestions("bootstrap-token"), client.ConnectorUnavailableError);
+  }
+  payload = [suggestion, suggestion];
+  await assert.rejects(api.getRootSuggestions("bootstrap-token"), client.ConnectorUnavailableError);
+  payload = [suggestion];
+  schemaVersion = "wrong";
+  await assert.rejects(api.getRootSuggestions("bootstrap-token"), client.ConnectorUnavailableError);
+});
+
+test("test_bootstrap_sends_selected_suggestion_ids", async () => {
+  const api = client.createConnectorSessionClient(async (_url, init) => {
+    assert.deepEqual(JSON.parse(String(init?.body)), { roots: ["/project"], suggestionIds: ["claude-config", "agent-skills"] });
+    return Response.json({ schemaVersion: "2026-09-10", requestId: "bootstrap", data: { sessionToken: "session", roots: [] } });
+  }, "");
+  await api.bootstrap("token", ["/project"], ["claude-config", "agent-skills"]);
+});
+
 function fact(
   key: CapabilityFact["key"],
   status: CapabilityFact["status"],
@@ -227,6 +259,18 @@ test("returns a complete rule detail", async () => {
   }), "http://127.0.0.1:4317", rule.id);
 
   assert.deepEqual(result, rule);
+});
+
+test("accepts custom Claude filenames in summaries and details and rejects empty filenames", async () => {
+  const custom = { ...rules[0]!, format: "claude", relativePath: ".claude/rules/security.MD", fileName: "security.MD" };
+  const customDetail = { ...custom, content: "# Security guidance\n" };
+  const envelope = (data: unknown) => ({ schemaVersion: "2026-09-10", requestId: "request-123", data });
+  assert.deepEqual(await getRules(async () => response(envelope([custom])), "http://127.0.0.1:4317"), [custom]);
+  assert.deepEqual(await getRule(async () => response(envelope(customDetail)), "http://127.0.0.1:4317", custom.id), customDetail);
+  for (const fileName of ["", null, 42]) {
+    await assert.rejects(getRules(async () => response(envelope([{ ...custom, fileName }])), "http://127.0.0.1:4317"), assertUnavailable);
+    await assert.rejects(getRule(async () => response(envelope({ ...customDetail, fileName })), "http://127.0.0.1:4317", custom.id), assertUnavailable);
+  }
 });
 
 test("rejects unknown rule enums, malformed envelopes, and unauthorized rules responses", async () => {

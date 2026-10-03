@@ -11,6 +11,19 @@ export type RuleToolStatus = "known_path" | "generic" | "unknown";
 export type ToolAdapterCapabilityStatus = "supported" | "partial" | "unknown" | "unsupported";
 export type ToolAdapterCapabilityKey = "discovery" | "read" | "write" | "loadVerification";
 
+export type RootSuggestionId = "claude-config" | "codex-config" | "agent-skills";
+
+export interface RuleRootSuggestion {
+  schemaVersion: typeof CONTRACT_SCHEMA_VERSION;
+  id: RootSuggestionId;
+  host: "claude-code" | "codex";
+  path: string;
+  purpose: string;
+  available: boolean;
+}
+
+export type RuleRootSuggestionPath = Pick<RuleRootSuggestion, "id" | "host" | "path" | "purpose">;
+
 export interface ToolAdapterEvidence {
   kind: "official_documentation" | "implementation" | "manual";
   claim: string;
@@ -70,7 +83,7 @@ export interface RuleSummary {
   id: string;
   rootId: string;
   relativePath: string;
-  fileName: "SKILL.md" | "CLAUDE.md" | "AGENTS.md";
+  fileName: string;
   format: RuleFormat;
   title: string;
   summary: string;

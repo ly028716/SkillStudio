@@ -1,11 +1,118 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, rm, symlink, writeFile, access, readFile, readdir } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, symlink, writeFile, access, readFile, readdir, rename } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
 import { RuleRepository, RuleRepositoryError } from "../apps/connector/src/rules/repository.js";
+
+test("initial registration rejects unreadable root entries and permits retry", async (t) => {
+  for (const profile of ["project", "claude-user", "codex-user", "agent-skills-user"] as const) {
+    const root = await temporaryRoot(t);
+    let failRead = true;
+    const repository = new RuleRepository({ beforeReadDirectoryForTests: () => {
+      if (failRead) throw new Error("injected root readdir failure");
+    } });
+    await assert.rejects(repository.addRoot(root, profile),
+      (error: unknown) => error instanceof RuleRepositoryError && error.code === "ROOT_UNAVAILABLE");
+    assert.deepEqual(repository.listRoots(), []);
+    assert.deepEqual(repository.listRules(), []);
+    failRead = false;
+    const scan = await repository.addRoot(root, profile);
+    assert.deepEqual(scan.issues, []);
+    assert.equal(repository.listRoots().length, 1);
+  }
+});
+
+test("initial registration retains descendant directory and file scan warnings", async (t) => {
+  const root = await temporaryRoot(t);
+  await write(root, "AGENTS.md", "# Readable rule");
+  await write(root, "rules/security.md", "# In unreadable directory");
+  const unreadableFile = await write(root, "CLAUDE.md", "# Unreadable file");
+  const repository = new RuleRepository({
+    beforeReadDirectoryForTests: (directory) => {
+      if (path.basename(directory) === "rules") throw new Error("injected descendant readdir failure");
+    },
+    beforeSecureOpenForTests: (file) => {
+      if (file === unreadableFile) throw new Error("injected file read failure");
+    },
+  });
+  const scan = await repository.addRoot(root, "claude-user");
+  assert.deepEqual(scan.issues.map(({ code, relativePath }) => ({ code, relativePath })).sort((a, b) => a.code.localeCompare(b.code)), [
+    { code: "UNREADABLE_DIRECTORY", relativePath: "rules" },
+    { code: "UNREADABLE_FILE", relativePath: "CLAUDE.md" },
+  ]);
+  assert.equal(repository.listRoots().length, 1);
+});
+
+test("later scans retain root unreadability as a scan issue", async (t) => {
+  const root = await temporaryRoot(t);
+  let failRead = false;
+  const repository = new RuleRepository({ beforeReadDirectoryForTests: () => {
+    if (failRead) throw new Error("injected later readdir failure");
+  } });
+  const initial = await repository.addRoot(root);
+  failRead = true;
+  const scan = await repository.scan(initial.root.id);
+  assert.deepEqual(scan.issues.map(({ code, relativePath }) => ({ code, relativePath })), [
+    { code: "UNREADABLE_DIRECTORY", relativePath: "." },
+  ]);
+  assert.equal(repository.listRoots().length, 1);
+});
+
+test("test_scans_only_paths_allowed_by_each_root_profile", async (t) => {
+  const expected = {
+    project: ["AGENTS.md", "CLAUDE.md", ".claude/rules/security.MD", ".claude/rules/SKILL.md", "rules/AGENTS.md", "skills/team/SKILL.md", "other/AGENTS.md", "other/SKILL.md", "rules/nested/SKILL.md"],
+    "claude-user": ["CLAUDE.md", "rules/security.md", "rules/AGENTS.md", "skills/team/SKILL.md"],
+    "codex-user": ["AGENTS.md"],
+    "agent-skills-user": ["skills/team/SKILL.md"],
+  };
+  for (const profile of ["project", "claude-user", "codex-user", "agent-skills-user"] as const) {
+    const root = await temporaryRoot(t);
+    for (const relativePath of ["AGENTS.md", "CLAUDE.md", ".claude/rules/security.MD", ".claude/rules/SKILL.md", "rules/security.md", "rules/AGENTS.md", "skills/team/SKILL.md", "other/AGENTS.md", "other/SKILL.md", "docs/security.md", ".claude/other.md", "rules/nested/security.md", "rules/nested/SKILL.md"]) {
+      await write(root, relativePath, "# Rule\n");
+    }
+    // Visiting either unrelated subtree would produce a MAX_DEPTH issue.
+    if (profile !== "project") {
+      await mkdir(path.join(root, "other", ...Array.from({ length: 35 }, () => "deep")), { recursive: true });
+      await mkdir(path.join(root, "rules/nested", ...Array.from({ length: 35 }, () => "deep")), { recursive: true });
+    }
+    const scan = await new RuleRepository().addRoot(root, profile);
+    assert.deepEqual(scan.rules.map((rule) => rule.relativePath).sort(), expected[profile].sort());
+    assert.deepEqual(scan.issues, []);
+    assert.equal("discoveryProfile" in scan.root, false);
+  }
+});
+
+test("test_custom_claude_rule_detail_and_update_revalidate_location", async (t) => {
+  for (const profile of ["project", "claude-user"] as const) {
+    const root = await temporaryRoot(t);
+    const relativePath = profile === "project" ? ".claude/rules/安全 策略.MD" : "rules/安全 策略.MD";
+    const filePath = await write(root, relativePath, "# Security guidance\n");
+    let contentReads = 0;
+    const repository = new RuleRepository({ beforeSecureOpenForTests: () => { contentReads += 1; } });
+    const scan = await repository.addRoot(root, profile);
+    const rule = scan.rules[0]!;
+    assert.equal(rule.fileName, "安全 策略.MD");
+    assert.equal(rule.format, "claude");
+    const detail = await repository.getRule(rule.id);
+    const updated = await repository.updateRule(rule.id, { content: "# Updated security\n", baseVersion: detail.contentVersion });
+    assert.equal(updated.fileName, "安全 策略.MD");
+    assert.equal(await readFile(filePath, "utf8"), updated.content);
+    await assert.rejects(repository.updateRule(rule.id, { content: "stale write", baseVersion: detail.contentVersion }),
+      (error: unknown) => error instanceof RuleRepositoryError && error.code === "CONFLICT");
+    const movedPath = path.join(root, "安全 策略.MD");
+    await rename(filePath, movedPath);
+    const readsBefore = contentReads;
+    await assert.rejects(repository.getRule(rule.id), (error: unknown) => error instanceof RuleRepositoryError && error.code === "NOT_FOUND");
+    await assert.rejects(repository.updateRule(rule.id, { content: "forbidden write", baseVersion: updated.contentVersion }),
+      (error: unknown) => error instanceof RuleRepositoryError && error.code === "NOT_FOUND");
+    assert.equal(contentReads, readsBefore);
+    assert.equal(await readFile(movedPath, "utf8"), updated.content);
+    assert.deepEqual((await repository.scan(scan.root.id)).rules, []);
+  }
+});
 
 async function temporaryRoot(t: test.TestContext): Promise<string> {
   const root = await mkdtemp(path.join(os.tmpdir(), "skillstudio-rules-"));
@@ -19,6 +126,81 @@ async function write(root: string, relativePath: string, content: string): Promi
   await writeFile(target, content, "utf8");
   return target;
 }
+
+test("fixed-name create and sync reject Claude rules format mismatches before mutation", async (t) => {
+  for (const profile of ["project", "claude-user"] as const) {
+    for (const format of ["skill", "agents"] as const) {
+      const root = await temporaryRoot(t);
+      const repository = new RuleRepository();
+      const scan = await repository.addRoot(root, profile);
+      const relativeDirectory = profile === "project" ? ".claude/rules" : "rules";
+      const request = { rootId: scan.root.id, relativeDirectory, format, content: "Unsupported target\n" };
+      const invalid = (error: unknown) => error instanceof RuleRepositoryError && error.code === "INVALID_REQUEST";
+      await assert.rejects(repository.createRule(request), invalid);
+      await assert.rejects(repository.writeSyncTarget({ ...request, expectedVersion: null }), invalid);
+      await assert.rejects(repository.inspectSyncTarget(scan.root.id, relativeDirectory, format), invalid);
+      assert.deepEqual(await readdir(root), []);
+      assert.deepEqual(repository.listRules(), []);
+
+      const fileName = format === "skill" ? "SKILL.md" : "AGENTS.md";
+      const existingPath = await write(root, `${relativeDirectory}/${fileName}`, "Existing Claude guidance\n");
+      const existingScan = await repository.scan(scan.root.id);
+      assert.equal(existingScan.rules[0]?.format, "claude");
+      await assert.rejects(repository.writeSyncTarget({ ...request, expectedVersion: existingScan.rules[0]!.contentVersion }), invalid);
+      assert.equal(await readFile(existingPath, "utf8"), "Existing Claude guidance\n");
+      assert.deepEqual(repository.listRules(), existingScan.rules);
+    }
+  }
+});
+
+test("fixed-name create and sync reject locations excluded by user profiles before mutation", async (t) => {
+  const targets = [
+    { profile: "claude-user", format: "claude", relativeDirectory: "other/nested" },
+    { profile: "codex-user", format: "agents", relativeDirectory: "other/nested" },
+    { profile: "agent-skills-user", format: "skill", relativeDirectory: "other/nested" },
+    { profile: "claude-user", format: "agents", relativeDirectory: "." },
+    { profile: "codex-user", format: "claude", relativeDirectory: "." },
+    { profile: "agent-skills-user", format: "skill", relativeDirectory: "." },
+  ] as const;
+  for (const { profile, format, relativeDirectory } of targets) {
+    const root = await temporaryRoot(t);
+    const repository = new RuleRepository();
+    const scan = await repository.addRoot(root, profile);
+    const request = { rootId: scan.root.id, relativeDirectory, format, content: "Excluded target\n" };
+    const invalid = (error: unknown) => error instanceof RuleRepositoryError && error.code === "INVALID_REQUEST";
+    await assert.rejects(repository.createRule(request), invalid);
+    await assert.rejects(repository.writeSyncTarget({ ...request, expectedVersion: null }), invalid);
+    await assert.rejects(repository.inspectSyncTarget(scan.root.id, relativeDirectory, format), invalid);
+    assert.deepEqual(await readdir(root), []);
+    assert.deepEqual(repository.listRules(), []);
+  }
+});
+
+test("supported fixed-name writes remain readable editable and discoverable in every root profile", async (t) => {
+  const targets = [
+    { profile: "project", format: "agents", relativeDirectory: "project" },
+    { profile: "project", format: "claude", relativeDirectory: ".claude/rules" },
+    { profile: "claude-user", format: "claude", relativeDirectory: "." },
+    { profile: "claude-user", format: "claude", relativeDirectory: "rules" },
+    { profile: "claude-user", format: "skill", relativeDirectory: "skills/example" },
+    { profile: "codex-user", format: "agents", relativeDirectory: "." },
+    { profile: "agent-skills-user", format: "skill", relativeDirectory: "skills/example" },
+  ] as const;
+  for (const { profile, format, relativeDirectory } of targets) {
+    const root = await temporaryRoot(t);
+    const repository = new RuleRepository();
+    const scan = await repository.addRoot(root, profile);
+    const request = { rootId: scan.root.id, relativeDirectory, format, content: "Created\n" };
+    const created = await repository.createRule(request);
+    assert.equal((await repository.getRule(created.id)).format, format);
+    const updated = await repository.updateRule(created.id, { content: "Edited\n", baseVersion: created.contentVersion });
+    const synced = await repository.writeSyncTarget({ ...request, content: "Synced\n", expectedVersion: updated.contentVersion });
+    assert.equal((await repository.getRule(synced.id)).content, "Synced\n");
+    assert.deepEqual((await repository.scan(scan.root.id)).rules, repository.listRules());
+    assert.equal(repository.listRules()[0]?.format, format);
+    assert.equal(repository.listRules()[0]?.id, created.id);
+  }
+});
 
 test("discovers all supported formats, including hidden and Chinese paths, but skips .git", async (t) => {
   const root = await temporaryRoot(t);
@@ -410,4 +592,76 @@ test("sync writes remain compatible with normal rule creation and editing", asyn
   assert.equal(edited.id, synced.id);
   assert.equal((await repository.getRule(synced.id)).content, "Edited afterward\n");
   assert.equal(repository.listRules({ rootId: scan.root.id })[0]?.contentVersion, edited.contentVersion);
+});
+
+test("addRoot removes only its own provisional registration when initial scanning fails", async (t) => {
+  const existing = await temporaryRoot(t);
+  const failing = await temporaryRoot(t);
+  class FailingScanRepository extends RuleRepository {
+    failNextScan = false;
+    override async scan(rootId: string) {
+      const scan = await super.scan(rootId);
+      if (this.failNextScan) {
+        this.failNextScan = false;
+        throw new Error("initial scan failed");
+      }
+      return scan;
+    }
+  }
+  const repository = new FailingScanRepository();
+  const registered = await repository.addRoot(existing);
+  repository.failNextScan = true;
+  await assert.rejects(repository.addRoot(failing, "claude-user"), /initial scan failed/);
+  assert.deepEqual(repository.listRoots(), [registered.root]);
+  assert.equal((await repository.addRoot(failing, "claude-user")).root.path, failing);
+});
+
+test("user root registration rejects symlink replacement after the first leaf lstat", async (t) => {
+  for (const profile of ["claude-user", "codex-user", "agent-skills-user"] as const) {
+    const root = await temporaryRoot(t);
+    const target = await temporaryRoot(t);
+    await write(target, "AGENTS.md", "private target rule");
+    let replaced = false;
+    let reads = 0;
+    const repository = new RuleRepository({
+      afterRootLstatForTests: async (inputPath) => {
+        assert.equal(inputPath, root);
+        replaced = true;
+        await rename(root, `${root}-original`);
+        t.after(() => rm(`${root}-original`, { recursive: true, force: true }));
+        await symlink(target, root, "junction");
+      },
+      beforeSecureOpenForTests: () => { reads += 1; },
+    });
+    await assert.rejects(repository.addRoot(root, profile), (error: unknown) => error instanceof RuleRepositoryError && error.code === "ROOT_UNAVAILABLE");
+    assert.equal(replaced, true);
+    assert.equal(reads, 0);
+    assert.deepEqual(repository.listRoots(), []);
+    assert.deepEqual(repository.listRules(), []);
+  }
+});
+
+test("user root registration rejects a changed real-directory identity", async (t) => {
+  const root = await temporaryRoot(t);
+  const repository = new RuleRepository({
+    afterRootLstatForTests: async () => {
+      await rename(root, `${root}-original`);
+      t.after(() => rm(`${root}-original`, { recursive: true, force: true }));
+      await mkdir(root);
+    },
+  });
+  await assert.rejects(repository.addRoot(root, "claude-user"), (error: unknown) => error instanceof RuleRepositoryError && error.code === "ROOT_UNAVAILABLE");
+  assert.deepEqual(repository.listRoots(), []);
+});
+
+test("manual project root registration retains canonical symlink compatibility", async (t) => {
+  const parent = await temporaryRoot(t);
+  const target = await temporaryRoot(t);
+  await write(target, "AGENTS.md", "# Project rule");
+  const alias = path.join(parent, "alias");
+  await symlink(target, alias, "junction");
+  const repository = new RuleRepository();
+  const scan = await repository.addRoot(alias);
+  assert.equal(scan.root.path, target);
+  assert.equal(scan.rules.length, 1);
 });

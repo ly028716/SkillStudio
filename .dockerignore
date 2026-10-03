@@ -1,0 +1,14 @@
+.git
+.superpowers
+node_modules
+**/node_modules
+**/dist
+.vite
+coverage
+.env
+.env.*
+pnpm-lock.yaml
+pnpm-workspace.yaml
+prototype
+tests
+docs

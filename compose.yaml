@@ -1,0 +1,49 @@
+name: skillstudio
+
+services:
+  connector:
+    build:
+      context: .
+      target: connector
+    environment:
+      SKILLSTUDIO_BOOTSTRAP_TOKEN: ${SKILLSTUDIO_BOOTSTRAP_TOKEN:?Set SKILLSTUDIO_BOOTSTRAP_TOKEN in .env}
+      SKILLSTUDIO_HOST: 0.0.0.0
+      SKILLSTUDIO_PORT: "4317"
+    volumes:
+      - type: bind
+        source: .
+        target: /workspace
+      - type: bind
+        source: ${SKILLSTUDIO_HOST_HOME:?Set SKILLSTUDIO_HOST_HOME in .env}/.claude
+        target: /root/.claude
+      - type: bind
+        source: ${SKILLSTUDIO_HOST_HOME:?Set SKILLSTUDIO_HOST_HOME in .env}/.codex
+        target: /root/.codex
+      - type: bind
+        source: ${SKILLSTUDIO_HOST_HOME:?Set SKILLSTUDIO_HOST_HOME in .env}/.agents
+        target: /root/.agents
+    expose:
+      - "4317"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4317/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 5s
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      target: web
+    depends_on:
+      connector:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${SKILLSTUDIO_WEB_PORT:-8080}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+    restart: unless-stopped

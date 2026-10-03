@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 
-import type { CreateRuleRequest, RuleDetail, RuleFormat, RuleRoot, RuleSummary, RuleWriteConflict, SyncRecord } from "@skillstudio/contracts";
-import { ConnectorUnavailableError, RuleWriteConflictError, RuleWriteRequestError, type ConnectorSessionClient } from "../../api/client.js";
+import type { CreateRuleRequest, RuleDetail, RuleFormat, RuleRoot, RuleRootSuggestion, RootSuggestionId, RuleSummary, RuleWriteConflict, SyncRecord } from "@skillstudio/contracts";
+import { ConnectorUnavailableError, PairingRequestError, RuleWriteConflictError, RuleWriteRequestError, type ConnectorSessionClient } from "../../api/client.js";
 import { SyncPreviewPanel, SyncRecordsView, syncOutcomeLabel } from "../sync/SyncPreviewPanel.js";
 
 export interface RuleFilters { query: string; rootId: string; format: "all" | RuleFormat; }
@@ -22,9 +22,36 @@ export function ruleStatusLabel(status: RuleSummary["toolStatus"]): string {
 }
 
 /** Bootstrap stores the Bearer token only inside the supplied session-client closure. */
-export async function pairAndLoadRules(api: ConnectorSessionClient, bootstrapToken: string, roots: string[]): Promise<RuleSummary[]> {
-  await api.bootstrap(bootstrapToken, roots);
+export async function pairAndLoadRules(api: ConnectorSessionClient, bootstrapToken: string, roots: string[], suggestionIds?: RootSuggestionId[]): Promise<RuleSummary[]> {
+  await api.bootstrap(bootstrapToken, roots, suggestionIds);
   return api.getRules();
+}
+
+function manualRootPaths(input: string): string[] {
+  return input.split(/[\r\n,;]/).map((root) => root.trim()).filter(Boolean);
+}
+
+export function canPairRules(token: string, input: string, selectedIds: RootSuggestionId[]): boolean {
+  return token.trim() !== "" && (manualRootPaths(input).length > 0 || selectedIds.length > 0);
+}
+
+export function pairingErrorMessage(error: unknown): string {
+  return error instanceof PairingRequestError ? error.message : "配对失败。请确认 token、根目录与本地 Connector，然后重试。";
+}
+
+export function PairingRootSuggestions({ suggestions, selectedIds, onToggle, disabled = false }: {
+  suggestions: RuleRootSuggestion[]; selectedIds: RootSuggestionId[];
+  onToggle: (id: RootSuggestionId, checked: boolean) => void; disabled?: boolean;
+}) {
+  return <fieldset className="root-suggestions"><legend>选择要授权的常见规则目录</legend>
+    <p>检查目录不会读取规则。仅勾选的目录会在配对后扫描。</p>
+    {suggestions.map((suggestion) => <label className="root-suggestion" key={suggestion.id}>
+      <input type="checkbox" checked={suggestion.available && selectedIds.includes(suggestion.id)} disabled={disabled || !suggestion.available}
+        onChange={(event) => onToggle(suggestion.id, event.target.checked)} />
+      <span><strong>{suggestion.host === "claude-code" ? "Claude Code" : suggestion.id === "agent-skills" ? "Codex Skills" : "Codex"}</strong>
+        <code>{suggestion.path}</code><span>{suggestion.purpose}</span><span className="suggestion-status">{suggestion.available ? "目录可用" : "目录不可用，无法选择"}</span></span>
+    </label>)}
+  </fieldset>;
 }
 
 /** The App retains this client while navigating away, so its in-memory session can be reused. */
@@ -96,7 +123,11 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
   const [bootstrapToken, setBootstrapToken] = useState("");
   const [rootInput, setRootInput] = useState("");
   const [pairing, setPairing] = useState(false);
-  const [pairingError, setPairingError] = useState(false);
+  const [pairingError, setPairingError] = useState("");
+  const [suggestions, setSuggestions] = useState<RuleRootSuggestion[]>([]);
+  const [selectedSuggestionIds, setSelectedSuggestionIds] = useState<RootSuggestionId[]>([]);
+  const [checkingSuggestions, setCheckingSuggestions] = useState(false);
+  const [suggestionError, setSuggestionError] = useState("");
   const [restoringSession, setRestoringSession] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detailState, setDetailState] = useState<RuleDetailState>({ status: "idle" });
@@ -154,12 +185,20 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
   const rootIds = useMemo(() => [...new Set((rules ?? []).map((rule) => rule.rootId))].sort(), [rules]);
 
   async function pair() {
-    const roots = rootInput.split(/[\r\n,;]/).map((root) => root.trim()).filter(Boolean);
-    if (bootstrapToken.trim() === "" || roots.length === 0) { setPairingError(true); return; }
+    if (pairing || checkingSuggestions || !canPairRules(bootstrapToken, rootInput, selectedSuggestionIds)) return;
+    const roots = manualRootPaths(rootInput);
     syncRecordsLoader.invalidate();
     detailLoader.invalidate();
-    setPairing(true); setPairingError(false); setRules(null); setSelectedId(null); setSyncOpen(false); setLastSyncRecord(null); setSyncRecords(null); setSyncRecordsError("");
-    try { setRules(await pairAndLoadRules(api, bootstrapToken, roots)); setRoots(api.getRoots()); setBootstrapToken(""); } catch { setPairingError(true); } finally { setPairing(false); }
+    setPairing(true); setPairingError(""); setRules(null); setSelectedId(null); setSyncOpen(false); setLastSyncRecord(null); setSyncRecords(null); setSyncRecordsError("");
+    try { setRules(await pairAndLoadRules(api, bootstrapToken.trim(), roots, selectedSuggestionIds)); setRoots(api.getRoots()); setBootstrapToken(""); } catch (error) { setPairingError(pairingErrorMessage(error)); } finally { setPairing(false); }
+  }
+
+  async function checkSuggestions() {
+    if (bootstrapToken.trim() === "" || checkingSuggestions || pairing) return;
+    setCheckingSuggestions(true); setSuggestionError("");
+    try { setSuggestions(await api.getRootSuggestions(bootstrapToken.trim())); setSelectedSuggestionIds([]); }
+    catch { setSuggestionError("无法检查常见规则目录。请确认 token 与本地 Connector，再点击检查按钮重试。"); }
+    finally { setCheckingSuggestions(false); }
   }
 
   function selectRule(id: string) {
@@ -262,7 +301,19 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
   return <section className="rules-library" aria-labelledby="rules-title">
     <header className="workspace-header"><div><p className="breadcrumbs">规则库 <span>/</span> 本地规则</p><h1 id="rules-title">多工具规则库</h1><p className="subtitle">查看、编辑并显式保存授权目录中的规则文件。保存成功表示源文件已写入，不代表目标工具已加载。</p></div><div className="scope-stamp"><span>范围</span><strong>本地 · 显式写入</strong></div></header>
     {rules === null && restoringSession && <div className="state-panel loading"><span className="pulse" aria-hidden="true" /><div><p className="eyebrow">SESSION</p><h2>正在恢复已配对会话</h2><p>若会话仍有效，将直接恢复规则索引。</p></div></div>}
-    {rules === null && !restoringSession && <section className="pairing-panel" aria-labelledby="pairing-title"><p className="eyebrow">SESSION PAIRING</p><h2 id="pairing-title">配对本次规则会话</h2><p>输入一次性 bootstrap token 和要扫描的本地根目录。授权令牌仅保留在页面内存中，刷新页面后需重新配对。</p><label>Bootstrap token<input type="password" autoComplete="off" value={bootstrapToken} onChange={(event) => setBootstrapToken(event.target.value)} /></label><label>规则根目录<textarea value={rootInput} onChange={(event) => setRootInput(event.target.value)} placeholder="每行一个本地绝对路径" /></label>{pairingError && <p className="pairing-error" role="alert">配对失败。请确认 token、根目录与本地 Connector，然后重试。</p>}<button className="pair-button" type="button" disabled={pairing} onClick={() => void pair()}>{pairing ? "正在配对…" : "配对并读取规则"}</button></section>}
+    {rules === null && !restoringSession && <section className="pairing-panel" aria-labelledby="pairing-title">
+      <p className="eyebrow">SESSION PAIRING</p><h2 id="pairing-title">配对本次规则会话</h2>
+      <p>输入一次性 bootstrap token，选择常见规则目录或手动输入本地根目录。授权令牌仅保留在页面内存中，刷新页面后需重新配对。</p>
+      <label>Bootstrap token<input type="password" autoComplete="off" value={bootstrapToken} disabled={pairing || checkingSuggestions}
+        onChange={(event) => { setBootstrapToken(event.target.value); setSuggestions([]); setSelectedSuggestionIds([]); setSuggestionError(""); setPairingError(""); }} /></label>
+      <button className="pair-button" type="button" disabled={pairing || checkingSuggestions || bootstrapToken.trim() === ""} onClick={() => void checkSuggestions()}>{checkingSuggestions ? "正在检查…" : "检查常见规则目录"}</button>
+      {suggestionError && <p className="pairing-error" role="alert">{suggestionError}</p>}
+      {suggestions.length > 0 && <PairingRootSuggestions suggestions={suggestions} selectedIds={selectedSuggestionIds} disabled={pairing || checkingSuggestions}
+        onToggle={(id, checked) => setSelectedSuggestionIds((current) => checked ? [...new Set([...current, id])] : current.filter((selected) => selected !== id))} />}
+      <label>规则根目录<textarea value={rootInput} disabled={pairing} onChange={(event) => setRootInput(event.target.value)} placeholder="每行一个本地绝对路径" /></label>
+      {pairingError && <p className="pairing-error" role="alert">{pairingError}</p>}
+      <button className="pair-button" type="button" disabled={pairing || checkingSuggestions || !canPairRules(bootstrapToken, rootInput, selectedSuggestionIds)} onClick={() => void pair()}>{pairing ? "正在配对…" : "配对并读取规则"}</button>
+    </section>}
     {rules !== null && <><div className="rule-toolbar"><div className="rule-filters" aria-label="规则筛选"><label>关键词<input value={filters.query} onChange={(event) => setFilters((value) => ({ ...value, query: event.target.value }))} placeholder="标题、摘要或路径" /></label><label>根目录<select value={filters.rootId} onChange={(event) => setFilters((value) => ({ ...value, rootId: event.target.value }))}><option value="all">全部根目录</option>{rootIds.map((rootId) => <option key={rootId} value={rootId}>{roots.find((root) => root.id === rootId)?.path ?? rootId}</option>)}</select></label><label>格式<select value={filters.format} onChange={(event) => setFilters((value) => ({ ...value, format: event.target.value as RuleFilters["format"] }))}><option value="all">全部格式</option>{(Object.keys(formatLabel) as RuleFormat[]).map((format) => <option key={format} value={format}>{formatLabel[format]}</option>)}</select></label></div><button className="primary-action" type="button" onClick={() => { setCreateRootId(roots[0]?.id ?? ""); setCreateOpen(true); setCreateError(""); }}>新建规则</button></div>
       {createOpen && <section className="create-panel" aria-labelledby="create-rule-title"><div className="create-panel-heading"><div><p className="eyebrow">NEW RULE FILE</p><h2 id="create-rule-title">新建规则</h2></div><button className="secondary-action" type="button" onClick={() => setCreateOpen(false)}>取消</button></div><div className="create-fields"><label>授权根目录<select value={createRootId} onChange={(event) => setCreateRootId(event.target.value)}>{roots.map((root) => <option key={root.id} value={root.id}>{root.path}</option>)}</select></label><label>相对目录<input value={createDirectory} onChange={(event) => setCreateDirectory(event.target.value)} placeholder=". 或例如 .agents/skills/review" /></label><label>格式<select value={createFormat} onChange={(event) => { const format = event.target.value as RuleFormat; setCreateFormat(format); setCreateContent(ruleTemplate(format)); }}><option value="agents">AGENTS.md</option><option value="claude">CLAUDE.md</option><option value="skill">SKILL.md</option></select></label></div><p className="target-preview"><span>将创建</span><code>{targetPath(roots.find((root) => root.id === createRootId), createDirectory, createFormat)}</code></p><label className="content-field">初始内容<textarea className="rule-source create-source" value={createContent} onChange={(event) => setCreateContent(event.target.value)} /></label>{createError && <p className="write-error" role="alert">{createError}</p>}<button className="primary-action" type="button" disabled={creating || roots.length === 0 || createRootId === ""} onClick={() => void createRule()}>{creating ? "正在创建…" : "确认创建"}</button></section>}
       {lastSyncRecord && <p className="sync-outcome" role="status">{syncOutcomeLabel(lastSyncRecord.status)}</p>}

@@ -11,6 +11,8 @@ import {
   type ConversionWarning,
   type RuleDetail,
   type RuleScanResult,
+  type RootSuggestionId,
+  type RuleRootSuggestion,
 } from "@skillstudio/contracts";
 
 test("models sync previews and metadata-only records", () => {
@@ -112,4 +114,27 @@ test("models summaries separately from rule content details", () => {
   assert.equal(issue.schemaVersion, CONTRACT_SCHEMA_VERSION);
   assert.equal("content" in rule, false);
   assert.equal(detail.content, "# Workspace skill");
+});
+
+test("models only the supported standard root suggestions", () => {
+  const suggestionId = "claude-config" satisfies RootSuggestionId;
+  const suggestion: RuleRootSuggestion = {
+    schemaVersion: CONTRACT_SCHEMA_VERSION,
+    id: suggestionId,
+    host: "claude-code",
+    path: "C:/Users/example/.claude",
+    purpose: "Claude Code user rules",
+    available: false,
+  };
+  // @ts-expect-error unknown candidate IDs are not part of the contract
+  const invalidId: RootSuggestionId = "custom";
+  // @ts-expect-error suggestions are restricted to supported hosts
+  const invalidHost: RuleRootSuggestion["host"] = "hermes";
+  // @ts-expect-error availability is a boolean contract field
+  const invalidAvailability: RuleRootSuggestion["available"] = "yes";
+  assert.equal(suggestion.id, "claude-config");
+  assert.equal(suggestion.available, false);
+  assert.equal(invalidId, "custom");
+  assert.equal(invalidHost, "hermes");
+  assert.equal(invalidAvailability, "yes");
 });
