@@ -10,6 +10,8 @@ import {
   type WritableRuleFormat,
   type RuleRoot,
   type RuleRootSuggestion,
+  type RuleScanIssue,
+  type RuleScanResult,
   type RootSuggestionId,
   type RuleSummary,
   type RuleWriteConflict,
@@ -191,6 +193,21 @@ function isRuleRoot(value: unknown): value is RuleRoot {
     && typeof value.path === "string";
 }
 
+function isRuleScanIssue(value: unknown): value is RuleScanIssue {
+  return isRecord(value)
+    && value.schemaVersion === CONTRACT_SCHEMA_VERSION
+    && typeof value.code === "string"
+    && typeof value.message === "string"
+    && (value.relativePath === undefined || typeof value.relativePath === "string");
+}
+
+function isRuleScanResult(value: unknown): value is RuleScanResult {
+  return isRecord(value)
+    && isRuleRoot(value.root)
+    && Array.isArray(value.rules) && value.rules.every(isRuleSummary)
+    && Array.isArray(value.issues) && value.issues.every(isRuleScanIssue);
+}
+
 function isRuleRootSuggestion(value: unknown): value is RuleRootSuggestion {
   return isRecord(value)
     && value.schemaVersion === CONTRACT_SCHEMA_VERSION
@@ -357,6 +374,7 @@ export interface ConnectorSessionClient {
   restoreSession(): Promise<RuleRoot[]>;
   getRoots(): RuleRoot[];
   getRules(options?: GetRulesOptions): Promise<RuleSummary[]>;
+  scanRoot(rootId: string): Promise<RuleScanResult>;
   getRule(id: string): Promise<RuleDetail>;
   createRule(request: CreateRuleRequest): Promise<RuleDetail>;
   updateRule(id: string, request: UpdateRuleRequest): Promise<RuleDetail>;
@@ -402,10 +420,10 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
     }
   }
 
-  async function syncData<T>(path: string, validator: (value: unknown) => value is T, body?: unknown): Promise<T> {
+  async function syncData<T>(path: string, validator: (value: unknown) => value is T, body?: unknown, method: "GET" | "POST" = body === undefined ? "GET" : "POST"): Promise<T> {
     try {
       const response = await fetchImpl(`${resolveConnectorBaseUrl(baseUrl)}${path}`, {
-        ...(body === undefined ? {} : { method: "POST" }),
+        method,
         credentials: "same-origin",
         headers: { Accept: "application/json", ...(body === undefined ? {} : { "Content-Type": "application/json" }),
         },
@@ -498,6 +516,9 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
     },
     getRules(options = {}) {
       return getRuleData(fetchImpl, baseUrl, rulePath(options), (value): value is RuleSummary[] => Array.isArray(value) && value.every(isRuleSummary));
+    },
+    scanRoot(rootId) {
+      return syncData(`/api/roots/${encodeURIComponent(rootId)}/scan`, isRuleScanResult, undefined, "POST");
     },
     getRule(id) {
       return getRuleData(fetchImpl, baseUrl, `/api/rules/${encodeURIComponent(id)}`, isRuleDetail);

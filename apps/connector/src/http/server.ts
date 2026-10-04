@@ -197,6 +197,18 @@ function writeRuleError(response: import("node:http").ServerResponse, requestId:
   });
 }
 
+function writeScanError(response: import("node:http").ServerResponse, requestId: string, error: unknown): void {
+  if (!(error instanceof RuleRepositoryError)) {
+    writeJson(response, 500, { code: "INTERNAL", message: "The connector could not scan the rule root.", requestId });
+    return;
+  }
+  const status = error.code === "NOT_FOUND" ? 404
+    : error.code === "PATH_OUTSIDE_ROOT" ? 403
+      : error.code === "ROOT_UNAVAILABLE" ? 409
+        : error.code === "INVALID_REQUEST" ? 400 : 500;
+  writeJson(response, status, { code: error.code, message: error.message, requestId });
+}
+
 async function rollbackRoots(rules: RuleRepository, rootIds: string[]): Promise<void> {
   await Promise.allSettled(rootIds.map((id) => rules.removeRoot(id)));
 }
@@ -353,7 +365,7 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
           writeJson(response, 503, { code: "STATE_UNAVAILABLE", message: "授权状态暂时无法持久保存，请重试。", requestId: id });
           return;
         }
-        const reactivatedIds = new Set(registration.reactivatedGrantIds);
+        const reactivatedIds = new Set(registration?.reactivatedGrantIds ?? []);
         temporarilyUnavailableGrants = temporarilyUnavailableGrants.filter(({ id: rootId }) => !reactivatedIds.has(rootId));
         writeJson(response, 400, error instanceof RuleRepositoryError && error.code === "INVALID_REQUEST"
           && error.message === "该目录与已登记的根目录重复或重叠。"
@@ -479,6 +491,33 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
       try {
         writeJson(response, 200, createEnvelope(id, await rules.updateRule(decodedRuleId, updateRequest)));
       } catch (error) { writeRuleError(response, id, error); }
+      return;
+    }
+
+    const scanRootId = pathname.match(/^\/api\/roots\/([^/]+)\/scan$/)?.[1];
+    if (scanRootId !== undefined && request.method === "POST") {
+      if (!isRuleSessionAuthorized(request)) {
+        writeJson(response, 401, unauthorized(id));
+        return;
+      }
+      let decodedRootId: string;
+      try { decodedRootId = decodeURIComponent(scanRootId); } catch {
+        writeJson(response, 400, invalidRuleQuery(id));
+        return;
+      }
+      if (!isRuleRootAuthorized(request, decodedRootId)) {
+        writeJson(response, 403, { code: "PATH_OUTSIDE_ROOT", message: "该会话未授权此规则根目录。", requestId: id });
+        return;
+      }
+      if ([...url.searchParams].length > 0) {
+        writeJson(response, 400, invalidRuleQuery(id));
+        return;
+      }
+      try {
+        writeJson(response, 200, createEnvelope(id, await rules.scan(decodedRootId)));
+      } catch (error) {
+        writeScanError(response, id, error);
+      }
       return;
     }
 

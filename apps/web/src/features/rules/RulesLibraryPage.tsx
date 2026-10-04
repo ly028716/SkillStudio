@@ -1,11 +1,24 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 
-import type { CreateRuleRequest, RuleDetail, RuleFormat, WritableRuleFormat, RuleRoot, RuleRootSuggestion, RootSuggestionId, RuleSummary, RuleWriteConflict, SyncRecord } from "@skillstudio/contracts";
-import { ConnectorUnavailableError, PairingRequestError, RuleWriteConflictError, RuleWriteRequestError, SessionRestoreError, type ConnectorSessionClient } from "../../api/client.js";
+import type { CreateRuleRequest, RuleDetail, RuleFormat, WritableRuleFormat, RuleRoot, RuleRootSuggestion, RootSuggestionId, RuleScanIssue, RuleSummary, RuleWriteConflict, SyncRecord } from "@skillstudio/contracts";
+import { ConnectorUnavailableError, PairingRequestError, RuleWriteConflictError, RuleWriteRequestError, SessionRestoreError, SyncRequestError, type ConnectorSessionClient } from "../../api/client.js";
 import { SyncPreviewPanel, SyncRecordsView, syncOutcomeLabel } from "../sync/SyncPreviewPanel.js";
 
 export interface RuleFilters { query: string; rootId: string; format: "all" | RuleFormat; }
 export type RuleDetailState = { status: "idle" | "loading" } | { status: "ready"; detail: RuleDetail } | { status: "error" };
+interface RootScanOutcome {
+  rootId: string;
+  rootPath: string;
+  scannedAt: string;
+  ruleCount: number | null;
+  issues: RuleScanIssue[];
+  error?: string;
+}
+interface ManualScanState {
+  status: "idle" | "scanning" | "complete";
+  currentRootId: string | null;
+  outcomes: RootScanOutcome[];
+}
 
 export function filterRules(rules: RuleSummary[], filters: RuleFilters): RuleSummary[] {
   const query = filters.query.trim().toLocaleLowerCase();
@@ -185,6 +198,8 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
   const [detailState, setDetailState] = useState<RuleDetailState>({ status: "idle" });
   const [detailRequest, setDetailRequest] = useState(0);
   const [roots, setRoots] = useState<RuleRoot[]>(() => api.getRoots());
+  const [manualScan, setManualScan] = useState<ManualScanState>({ status: "idle", currentRootId: null, outcomes: [] });
+  const scanInProgress = useRef(false);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
@@ -237,7 +252,7 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
   }
 
   const visibleRules = useMemo(() => filterRules(rules ?? [], filters), [rules, filters]);
-  const rootIds = useMemo(() => [...new Set((rules ?? []).map((rule) => rule.rootId))].sort(), [rules]);
+  const rootIds = useMemo(() => roots.map((root) => root.id).sort(), [roots]);
 
   async function pair() {
     if (pairing || checkingSuggestions || !canPairRules(bootstrapToken, rootInput, selectedSuggestionIds)) return;
@@ -245,6 +260,7 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
     syncRecordsLoader.invalidate();
     detailLoader.invalidate();
     setPairing(true); setPairingError(""); setRules(null); setSelectedId(null); setSyncOpen(false); setLastSyncRecord(null); setSyncRecords(null); setSyncRecordsError("");
+    setManualScan({ status: "idle", currentRootId: null, outcomes: [] });
     setRestoreError("");
     try { setRules(await pairAndLoadRules(api, bootstrapToken.trim(), roots, selectedSuggestionIds)); setRoots(api.getRoots()); setBootstrapToken(""); setRestoreError(""); } catch (error) { setPairingError(pairingErrorMessage(error)); } finally { setPairing(false); }
   }
@@ -255,6 +271,54 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
     try { setSuggestions(await api.getRootSuggestions(bootstrapToken.trim())); setSelectedSuggestionIds([]); }
     catch { setSuggestionError("无法检查常见规则目录。请确认 token 与本地 Connector，再点击检查按钮重试。"); }
     finally { setCheckingSuggestions(false); }
+  }
+
+  async function rescanRules() {
+    if (rules === null || scanInProgress.current) return;
+    const targets = filters.rootId === "all" ? roots : roots.filter((root) => root.id === filters.rootId);
+    if (targets.length === 0) return;
+    scanInProgress.current = true;
+    setManualScan((current) => ({ ...current, status: "scanning", currentRootId: targets[0]!.id }));
+    for (const root of targets) {
+      setManualScan((current) => ({ ...current, status: "scanning", currentRootId: root.id }));
+      try {
+        const result = await api.scanRoot(root.id);
+        setRules((current) => [
+          ...(current ?? []).filter((rule) => rule.rootId !== root.id),
+          ...result.rules,
+        ].sort((a, b) => a.title.localeCompare(b.title) || a.relativePath.localeCompare(b.relativePath)));
+        const outcome: RootScanOutcome = {
+          rootId: root.id,
+          rootPath: root.path,
+          scannedAt: new Date().toISOString(),
+          ruleCount: result.rules.length,
+          issues: result.issues,
+        };
+        setManualScan((current) => ({
+          ...current,
+          outcomes: [...current.outcomes.filter((item) => item.rootId !== root.id), outcome],
+        }));
+      } catch (error) {
+        const outcome: RootScanOutcome = {
+          rootId: root.id,
+          rootPath: root.path,
+          scannedAt: new Date().toISOString(),
+          ruleCount: null,
+          issues: [],
+          error: error instanceof SyncRequestError
+            ? error.message
+            : error instanceof ConnectorUnavailableError
+              ? "无法连接本地 Connector。"
+              : "扫描失败，请重试。",
+        };
+        setManualScan((current) => ({
+          ...current,
+          outcomes: [...current.outcomes.filter((item) => item.rootId !== root.id), outcome],
+        }));
+      }
+    }
+    setManualScan((current) => ({ ...current, status: "complete", currentRootId: null }));
+    scanInProgress.current = false;
   }
 
   function selectRule(id: string) {
@@ -371,7 +435,17 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
       {pairingError && <p className="pairing-error" role="alert">{pairingError}</p>}
       <button className="pair-button" type="button" disabled={pairing || checkingSuggestions || !canPairRules(bootstrapToken, rootInput, selectedSuggestionIds)} onClick={() => void pair()}>{pairing ? "正在配对…" : "配对并读取规则"}</button>
     </section>}
-      {rules !== null && <><div className="rule-toolbar"><div className="rule-filters" aria-label="规则筛选"><label>关键词<input value={filters.query} onChange={(event) => setFilters((value) => ({ ...value, query: event.target.value }))} placeholder="标题、摘要或路径" /></label><label>根目录<select value={filters.rootId} onChange={(event) => setFilters((value) => ({ ...value, rootId: event.target.value }))}><option value="all">全部根目录</option>{rootIds.map((rootId) => <option key={rootId} value={rootId}>{roots.find((root) => root.id === rootId)?.path ?? rootId}</option>)}</select></label><label>格式<select value={filters.format} onChange={(event) => setFilters((value) => ({ ...value, format: event.target.value as RuleFilters["format"] }))}><option value="all">全部格式</option>{(Object.keys(formatLabel) as RuleFormat[]).map((format) => <option key={format} value={format}>{formatLabel[format]}</option>)}</select></label></div><button className="primary-action" type="button" onClick={() => { setCreateRootId(roots[0]?.id ?? ""); setCreateOpen(true); setCreateError(""); }}>新建规则</button></div>
+      {rules !== null && <><div className="rule-toolbar"><div className="rule-filters" aria-label="规则筛选"><label>关键词<input value={filters.query} onChange={(event) => setFilters((value) => ({ ...value, query: event.target.value }))} placeholder="标题、摘要或路径" /></label><label>根目录<select value={filters.rootId} onChange={(event) => setFilters((value) => ({ ...value, rootId: event.target.value }))}><option value="all">全部根目录</option>{rootIds.map((rootId) => <option key={rootId} value={rootId}>{roots.find((root) => root.id === rootId)?.path ?? rootId}</option>)}</select></label><label>格式<select value={filters.format} onChange={(event) => setFilters((value) => ({ ...value, format: event.target.value as RuleFilters["format"] }))}><option value="all">全部格式</option>{(Object.keys(formatLabel) as RuleFormat[]).map((format) => <option key={format} value={format}>{formatLabel[format]}</option>)}</select></label></div><div className="rule-toolbar-actions"><button className="secondary-action" type="button" disabled={manualScan.status === "scanning" || roots.length === 0} onClick={() => void rescanRules()}>{manualScan.status === "scanning" ? "正在扫描…" : filters.rootId === "all" ? "重新扫描全部根目录" : "重新扫描此目录"}</button><button className="primary-action" type="button" onClick={() => { setCreateRootId(roots[0]?.id ?? ""); setCreateOpen(true); setCreateError(""); }}>新建规则</button></div></div>
+      <section className="root-scan-status" aria-label="目录扫描状态" aria-live="polite" aria-busy={manualScan.status === "scanning"}>
+        {manualScan.status === "idle" && <p>重新扫描可发现授权目录中的外部新增、删除或修改。扫描只读取已授权目录。</p>}
+        {manualScan.status === "scanning" && <p>正在扫描：{roots.find((root) => root.id === manualScan.currentRootId)?.path ?? "授权目录"}。{filters.rootId === "all" ? "全部目录将依次扫描。" : ""}</p>}
+        {manualScan.status === "complete" && manualScan.outcomes.length === 0 && <p>没有可用的扫描结果。</p>}
+        {manualScan.outcomes.length > 0 && <ul>{manualScan.outcomes.map((outcome) => <li key={outcome.rootId} className={`root-scan-outcome${outcome.error ? " failed" : outcome.issues.length > 0 ? " has-issues" : ""}`}>
+          <div className="root-scan-summary"><strong>{outcome.rootPath}</strong><span>{outcome.error ? "扫描失败，列表可能已过期" : outcome.issues.length > 0 ? `扫描完成，部分结果（${outcome.issues.length} 个问题）` : "扫描完成"}</span></div>
+          <p>{new Date(outcome.scannedAt).toLocaleString()} · {outcome.error ? outcome.error : `发现 ${outcome.ruleCount} 条规则`}</p>
+          {outcome.issues.length > 0 && <ul className="root-scan-issues">{outcome.issues.slice(0, 20).map((issue, index) => <li key={`${issue.code}-${issue.relativePath ?? ""}-${index}`}>{issue.relativePath ? `${issue.relativePath}：` : ""}{issue.message}</li>)}{outcome.issues.length > 20 && <li>另有 {outcome.issues.length - 20} 个问题未展开。</li>}</ul>}
+        </li>)}</ul>}
+      </section>
       {createOpen && <section className="create-panel" aria-labelledby="create-rule-title"><div className="create-panel-heading"><div><p className="eyebrow">NEW RULE FILE</p><h2 id="create-rule-title">新建规则</h2></div><button className="secondary-action" type="button" onClick={() => setCreateOpen(false)}>取消</button></div><div className="create-fields"><label>授权根目录<select value={createRootId} onChange={(event) => setCreateRootId(event.target.value)}>{roots.map((root) => <option key={root.id} value={root.id}>{root.path}</option>)}</select></label><label>相对目录<input value={createDirectory} onChange={(event) => setCreateDirectory(event.target.value)} placeholder=". 或例如 .agents/skills/review" /></label><label>格式<select value={createFormat} onChange={(event) => { const format = event.target.value as WritableRuleFormat; setCreateFormat(format); setCreateContent(ruleTemplate(format)); }}><option value="agents">AGENTS.md</option><option value="claude">CLAUDE.md</option><option value="skill">SKILL.md</option></select></label></div><p className="target-preview"><span>将创建</span><code>{targetPath(roots.find((root) => root.id === createRootId), createDirectory, createFormat)}</code></p><label className="content-field">初始内容<textarea className="rule-source create-source" value={createContent} onChange={(event) => setCreateContent(event.target.value)} /></label>{createError && <p className="write-error" role="alert">{createError}</p>}<button className="primary-action" type="button" disabled={creating || roots.length === 0 || createRootId === ""} onClick={() => void createRule()}>{creating ? "正在创建…" : "确认创建"}</button></section>}
       {lastSyncRecord && <p className="sync-outcome" role="status">{syncOutcomeLabel(lastSyncRecord.status)}</p>}
       <div className="rules-layout"><div className="rule-list" aria-live="polite"><p className="rule-count">{visibleRules.length} 条规则</p>{visibleRules.length === 0 && <p className="empty-rules">没有匹配的规则。</p>}{visibleRules.map((rule) => <button key={rule.id} type="button" className={`rule-item ${selectedId === rule.id ? "selected" : ""}`} onClick={() => selectRule(rule.id)}><span className="rule-item-top"><strong>{rule.title}</strong><span className={`rule-status ${rule.toolStatus}`}>{ruleStatusLabel(rule.toolStatus)}</span></span><span className="rule-path">{rule.relativePath}</span><span className="rule-summary">{rule.summary}</span><span className="rule-tags"><span>{formatLabel[rule.format]}</span><span>根：{roots.find((root) => root.id === rule.rootId)?.path ?? rule.rootId}</span><span>指纹：{rule.contentVersion}</span></span></button>)}</div>

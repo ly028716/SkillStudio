@@ -136,6 +136,34 @@ test("lists authenticated rule summaries filtered by q and format", async () => 
   });
 });
 
+test("rescans an authorized root and rejects scans outside the paired roots", async () => {
+  await withRules(async (rules) => {
+    const root = rules.listRoots()[0]!;
+    const addedPath = path.join(root.path, "external-skill", "SKILL.md");
+    await mkdir(path.dirname(addedPath), { recursive: true });
+    await writeFile(addedPath, "---\nname: external-skill\ndescription: Added outside the app.\n---\n\n# External skill\n", "utf8");
+
+    await withConnector(async (baseUrl) => {
+      const response = await fetch(`${baseUrl}/api/roots/${encodeURIComponent(root.id)}/scan`, { method: "POST" });
+      assert.equal(response.status, 200);
+      assertSafeJsonHeaders(response);
+      const envelope = await response.json() as { data: { rules: RuleSummary[]; issues: unknown[] } };
+      assert.ok(envelope.data.rules.some((rule) => rule.relativePath === "external-skill/SKILL.md"));
+      assert.deepEqual(envelope.data.issues, []);
+    }, { rules, isRuleSessionAuthorized: () => true, isRuleRootAuthorized: (_request, rootId) => rootId === root.id });
+
+    await withConnector(async (baseUrl) => {
+      const response = await fetch(`${baseUrl}/api/roots/${encodeURIComponent(root.id)}/scan`, { method: "POST" });
+      assert.equal(response.status, 403);
+      assert.deepEqual(await response.json(), {
+        code: "PATH_OUTSIDE_ROOT",
+        message: "该会话未授权此规则根目录。",
+        requestId: "request-123",
+      });
+    }, { rules, isRuleSessionAuthorized: () => true, isRuleRootAuthorized: () => false });
+  });
+});
+
 test("returns an authenticated rule detail and NOT_FOUND for an unknown id", async () => {
   await withRules(async (rules, _summaries, detail) => {
     await withConnector(async (baseUrl) => {
