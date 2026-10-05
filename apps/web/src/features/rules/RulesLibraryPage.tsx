@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 
 import type { CreateRuleRequest, RuleDetail, RuleFormat, WritableRuleFormat, RuleRoot, RuleRootSuggestion, RootSuggestionId, RuleScanIssue, RuleSummary, RuleWriteConflict, SyncRecord } from "@skillstudio/contracts";
 import { ConnectorUnavailableError, PairingRequestError, RuleWriteConflictError, RuleWriteRequestError, SessionRestoreError, SyncRequestError, type ConnectorSessionClient } from "../../api/client.js";
+import { validateRuleDraft } from "./rule-draft-validation.js";
+import { createScanTargets, markScanTarget, scanProgressLabel, scanTargetStatusLabel, type ScanProgressTarget } from "./scan-progress.js";
 import { SyncPreviewPanel, SyncRecordsView, syncOutcomeLabel } from "../sync/SyncPreviewPanel.js";
 
 export interface RuleFilters { query: string; rootId: string; format: "all" | RuleFormat; }
@@ -17,6 +19,7 @@ interface RootScanOutcome {
 interface ManualScanState {
   status: "idle" | "scanning" | "complete";
   currentRootId: string | null;
+  progressTargets: ScanProgressTarget[];
   outcomes: RootScanOutcome[];
 }
 
@@ -180,6 +183,30 @@ function targetPath(root: RuleRoot | undefined, relativeDirectory: string, forma
 
 export interface RulesLibraryPageProps { api: ConnectorSessionClient; }
 
+function RuleDraftEditor({ format, value, onChange, disabled }: {
+  format: RuleFormat; value: string; onChange: (value: string) => void; disabled: boolean;
+}) {
+  const [wrapLongLines, setWrapLongLines] = useState(true);
+  const validation = validateRuleDraft(format, value);
+  const size = validation.byteLength < 1024
+    ? `${validation.byteLength} B`
+    : `${(validation.byteLength / 1024).toFixed(1)} KiB`;
+  return <div className="draft-editor">
+    <div className="draft-editor-toolbar">
+      <span>{validation.lineCount} 行 · {size} / 1 MiB</span>
+      <label><input type="checkbox" checked={wrapLongLines} disabled={disabled} onChange={(event) => setWrapLongLines(event.target.checked)} />自动换行</label>
+    </div>
+    <textarea className={`rule-source draft-source ${wrapLongLines ? "wrap-lines" : "no-wrap"}`} value={value}
+      onChange={(event) => onChange(event.target.value)} aria-label="规则正文编辑器" aria-describedby="draft-validation"
+      disabled={disabled} wrap={wrapLongLines ? "soft" : "off"} spellCheck={false} />
+    <div id="draft-validation" className="draft-validation" aria-live="polite">
+      {validation.error ? <p className="draft-validation-error" role="alert">{validation.error}</p>
+        : <p className="draft-validation-ok">正文大小符合保存限制。</p>}
+      {validation.warning && <p className="draft-validation-warning">{validation.warning}</p>}
+    </div>
+  </div>;
+}
+
 export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
   const [rules, setRules] = useState<RuleSummary[] | null>(null);
   const [filters, setFilters] = useState<RuleFilters>({ query: "", rootId: "all", format: "all" });
@@ -198,7 +225,11 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
   const [detailState, setDetailState] = useState<RuleDetailState>({ status: "idle" });
   const [detailRequest, setDetailRequest] = useState(0);
   const [roots, setRoots] = useState<RuleRoot[]>(() => api.getRoots());
-  const [manualScan, setManualScan] = useState<ManualScanState>({ status: "idle", currentRootId: null, outcomes: [] });
+  const [rootManagementOpen, setRootManagementOpen] = useState(false);
+  const [newRootPath, setNewRootPath] = useState("");
+  const [rootManagementBusy, setRootManagementBusy] = useState(false);
+  const [rootManagementError, setRootManagementError] = useState("");
+  const [manualScan, setManualScan] = useState<ManualScanState>({ status: "idle", currentRootId: null, progressTargets: [], outcomes: [] });
   const scanInProgress = useRef(false);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
@@ -252,7 +283,9 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
   }
 
   const visibleRules = useMemo(() => filterRules(rules ?? [], filters), [rules, filters]);
-  const rootIds = useMemo(() => roots.map((root) => root.id).sort(), [roots]);
+  const availableRoots = useMemo(() => roots.filter((root) => root.availability !== "unavailable"), [roots]);
+  const rootIds = useMemo(() => availableRoots.map((root) => root.id).sort(), [availableRoots]);
+  const draftValidation = detailState.status === "ready" ? validateRuleDraft(detailState.detail.format, draft) : null;
 
   async function pair() {
     if (pairing || checkingSuggestions || !canPairRules(bootstrapToken, rootInput, selectedSuggestionIds)) return;
@@ -260,7 +293,7 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
     syncRecordsLoader.invalidate();
     detailLoader.invalidate();
     setPairing(true); setPairingError(""); setRules(null); setSelectedId(null); setSyncOpen(false); setLastSyncRecord(null); setSyncRecords(null); setSyncRecordsError("");
-    setManualScan({ status: "idle", currentRootId: null, outcomes: [] });
+    setManualScan({ status: "idle", currentRootId: null, progressTargets: [], outcomes: [] });
     setRestoreError("");
     try { setRules(await pairAndLoadRules(api, bootstrapToken.trim(), roots, selectedSuggestionIds)); setRoots(api.getRoots()); setBootstrapToken(""); setRestoreError(""); } catch (error) { setPairingError(pairingErrorMessage(error)); } finally { setPairing(false); }
   }
@@ -273,14 +306,84 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
     finally { setCheckingSuggestions(false); }
   }
 
+  async function addAuthorizedRoot() {
+    if (rootManagementBusy || manualScan.status === "scanning" || newRootPath.trim() === "") return;
+    setRootManagementBusy(true);
+    setRootManagementError("");
+    try {
+      const result = await api.addRoot(newRootPath.trim());
+      setRoots(api.getRoots());
+      setRules((current) => [
+        ...(current ?? []).filter((rule) => rule.rootId !== result.root.id),
+        ...result.rules,
+      ].sort((a, b) => a.title.localeCompare(b.title) || a.relativePath.localeCompare(b.relativePath)));
+      setNewRootPath("");
+      setManualScan((current) => ({
+        ...current,
+        status: "complete",
+        currentRootId: null,
+        outcomes: [...current.outcomes.filter((item) => item.rootId !== result.root.id), {
+          rootId: result.root.id,
+          rootPath: result.root.path,
+          scannedAt: new Date().toISOString(),
+          ruleCount: result.rules.length,
+          issues: result.issues,
+        }],
+      }));
+    } catch (error) {
+      setRootManagementError(error instanceof SyncRequestError
+        ? error.message
+        : error instanceof ConnectorUnavailableError
+          ? "无法连接本地 Connector，请重试。"
+          : "添加目录失败，请检查路径并重试。");
+    } finally { setRootManagementBusy(false); }
+  }
+
+  async function revokeAuthorizedRoot(root: RuleRoot) {
+    if (rootManagementBusy || manualScan.status === "scanning") return;
+    const selectedRule = rules?.find((rule) => rule.id === selectedId);
+    const hasDraft = editing && selectedRule?.rootId === root.id && detailState.status === "ready"
+      && draft !== detailState.detail.content;
+    const confirmation = hasDraft
+      ? `撤销授权不会删除目录或文件，但会关闭当前编辑并丢弃未保存草稿。仍要撤销「${root.path}」吗？`
+      : `撤销对「${root.path}」的授权？磁盘目录和文件不会被删除。`;
+    if (!window.confirm(confirmation)) return;
+    setRootManagementBusy(true);
+    setRootManagementError("");
+    try {
+      await api.revokeRoot(root.id);
+      setRoots(api.getRoots());
+      setRules((current) => (current ?? []).filter((rule) => rule.rootId !== root.id));
+      setManualScan((current) => ({ ...current, outcomes: current.outcomes.filter((item) => item.rootId !== root.id) }));
+      if (filters.rootId === root.id) setFilters((current) => ({ ...current, rootId: "all" }));
+      if (selectedRule?.rootId === root.id) {
+        detailLoader.invalidate();
+        setSelectedId(null);
+        setDetailState({ status: "idle" });
+        setEditing(false);
+        setDraft("");
+        setConflict(null);
+      }
+      setLastSyncRecord((record) => record !== null && (record.source.rootId === root.id || record.target.rootId === root.id) ? null : record);
+      void syncRecordsLoader.refresh();
+    } catch (error) {
+      setRootManagementError(error instanceof SyncRequestError
+        ? error.message
+        : error instanceof ConnectorUnavailableError
+          ? "无法连接本地 Connector，请重试。"
+          : "撤销授权失败，请重试。");
+    } finally { setRootManagementBusy(false); }
+  }
+
   async function rescanRules() {
     if (rules === null || scanInProgress.current) return;
-    const targets = filters.rootId === "all" ? roots : roots.filter((root) => root.id === filters.rootId);
+    const targets = filters.rootId === "all" ? availableRoots : availableRoots.filter((root) => root.id === filters.rootId);
     if (targets.length === 0) return;
     scanInProgress.current = true;
-    setManualScan((current) => ({ ...current, status: "scanning", currentRootId: targets[0]!.id }));
+    setManualScan((current) => ({ ...current, status: "scanning", currentRootId: targets[0]!.id, progressTargets: createScanTargets(targets) }));
     for (const root of targets) {
-      setManualScan((current) => ({ ...current, status: "scanning", currentRootId: root.id }));
+      setManualScan((current) => ({ ...current, status: "scanning", currentRootId: root.id,
+        progressTargets: markScanTarget(current.progressTargets, root.id, "scanning") }));
       try {
         const result = await api.scanRoot(root.id);
         setRules((current) => [
@@ -296,6 +399,7 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
         };
         setManualScan((current) => ({
           ...current,
+          progressTargets: markScanTarget(current.progressTargets, root.id, result.issues.length > 0 ? "partial" : "complete"),
           outcomes: [...current.outcomes.filter((item) => item.rootId !== root.id), outcome],
         }));
       } catch (error) {
@@ -313,6 +417,7 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
         };
         setManualScan((current) => ({
           ...current,
+          progressTargets: markScanTarget(current.progressTargets, root.id, "failed"),
           outcomes: [...current.outcomes.filter((item) => item.rootId !== root.id), outcome],
         }));
       }
@@ -343,7 +448,7 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
   }
 
   async function saveDraft(detail: RuleDetail) {
-    if (draft === detail.content || saving) return;
+    if (draft === detail.content || saving || validateRuleDraft(detail.format, draft).error !== null) return;
     setSaving(true);
     setSaveError("");
     setConflict(null);
@@ -435,10 +540,11 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
       {pairingError && <p className="pairing-error" role="alert">{pairingError}</p>}
       <button className="pair-button" type="button" disabled={pairing || checkingSuggestions || !canPairRules(bootstrapToken, rootInput, selectedSuggestionIds)} onClick={() => void pair()}>{pairing ? "正在配对…" : "配对并读取规则"}</button>
     </section>}
-      {rules !== null && <><div className="rule-toolbar"><div className="rule-filters" aria-label="规则筛选"><label>关键词<input value={filters.query} onChange={(event) => setFilters((value) => ({ ...value, query: event.target.value }))} placeholder="标题、摘要或路径" /></label><label>根目录<select value={filters.rootId} onChange={(event) => setFilters((value) => ({ ...value, rootId: event.target.value }))}><option value="all">全部根目录</option>{rootIds.map((rootId) => <option key={rootId} value={rootId}>{roots.find((root) => root.id === rootId)?.path ?? rootId}</option>)}</select></label><label>格式<select value={filters.format} onChange={(event) => setFilters((value) => ({ ...value, format: event.target.value as RuleFilters["format"] }))}><option value="all">全部格式</option>{(Object.keys(formatLabel) as RuleFormat[]).map((format) => <option key={format} value={format}>{formatLabel[format]}</option>)}</select></label></div><div className="rule-toolbar-actions"><button className="secondary-action" type="button" disabled={manualScan.status === "scanning" || roots.length === 0} onClick={() => void rescanRules()}>{manualScan.status === "scanning" ? "正在扫描…" : filters.rootId === "all" ? "重新扫描全部根目录" : "重新扫描此目录"}</button><button className="primary-action" type="button" onClick={() => { setCreateRootId(roots[0]?.id ?? ""); setCreateOpen(true); setCreateError(""); }}>新建规则</button></div></div>
+      {rules !== null && <><div className="rule-toolbar"><div className="rule-filters" aria-label="规则筛选"><label>关键词<input value={filters.query} onChange={(event) => setFilters((value) => ({ ...value, query: event.target.value }))} placeholder="标题、摘要或路径" /></label><label>根目录<select value={filters.rootId} onChange={(event) => setFilters((value) => ({ ...value, rootId: event.target.value }))}><option value="all">全部根目录</option>{rootIds.map((rootId) => <option key={rootId} value={rootId}>{roots.find((root) => root.id === rootId)?.path ?? rootId}</option>)}</select></label><label>格式<select value={filters.format} onChange={(event) => setFilters((value) => ({ ...value, format: event.target.value as RuleFilters["format"] }))}><option value="all">全部格式</option>{(Object.keys(formatLabel) as RuleFormat[]).map((format) => <option key={format} value={format}>{formatLabel[format]}</option>)}</select></label></div><div className="rule-toolbar-actions"><button className="secondary-action" type="button" disabled={manualScan.status === "scanning" || availableRoots.length === 0} onClick={() => void rescanRules()}>{manualScan.status === "scanning" ? "正在扫描…" : filters.rootId === "all" ? "重新扫描全部根目录" : "重新扫描此目录"}</button><button className="secondary-action" type="button" aria-expanded={rootManagementOpen} onClick={() => { setRootManagementOpen((open) => !open); setRootManagementError(""); }}>管理授权目录</button><button className="primary-action" type="button" onClick={() => { setCreateRootId(availableRoots[0]?.id ?? ""); setCreateOpen(true); setCreateError(""); }}>新建规则</button></div></div>
+      {rootManagementOpen && <section className="root-management" aria-labelledby="root-management-title"><div><p className="eyebrow">AUTHORIZED DIRECTORIES</p><h2 id="root-management-title">已授权目录</h2><p>添加目录后会立即扫描。撤销只会解除 SkillStudio 的访问授权，不会删除磁盘目录或规则文件。</p></div><ul>{roots.map((root) => <li key={root.id}><div><strong>{root.path}</strong><span className={root.availability === "unavailable" ? "unavailable-root" : "available-root"}>{root.availability === "unavailable" ? "暂不可访问" : "可访问"}</span></div><button className="secondary-action" type="button" disabled={rootManagementBusy || manualScan.status === "scanning"} onClick={() => void revokeAuthorizedRoot(root)}>{rootManagementBusy ? "处理中…" : "撤销授权"}</button></li>)}</ul>{roots.length === 0 && <p className="empty-rules">当前没有已授权目录。添加一个绝对路径即可开始扫描。</p>}<div className="root-management-add"><label>添加本地目录<input value={newRootPath} disabled={rootManagementBusy || manualScan.status === "scanning"} onChange={(event) => setNewRootPath(event.target.value)} placeholder="输入本地绝对路径" /></label><button className="primary-action" type="button" disabled={rootManagementBusy || manualScan.status === "scanning" || newRootPath.trim() === ""} onClick={() => void addAuthorizedRoot()}>{rootManagementBusy ? "正在添加并扫描…" : "添加并扫描"}</button></div>{rootManagementError && <p className="write-error" role="alert">{rootManagementError}</p>}</section>}
       <section className="root-scan-status" aria-label="目录扫描状态" aria-live="polite" aria-busy={manualScan.status === "scanning"}>
         {manualScan.status === "idle" && <p>重新扫描可发现授权目录中的外部新增、删除或修改。扫描只读取已授权目录。</p>}
-        {manualScan.status === "scanning" && <p>正在扫描：{roots.find((root) => root.id === manualScan.currentRootId)?.path ?? "授权目录"}。{filters.rootId === "all" ? "全部目录将依次扫描。" : ""}</p>}
+        {manualScan.status === "scanning" && <><p>目录进度：{scanProgressLabel(manualScan.progressTargets)} · 正在扫描：{roots.find((root) => root.id === manualScan.currentRootId)?.path ?? "授权目录"}</p><ul className="root-scan-progress" aria-label="扫描目录进度">{manualScan.progressTargets.map((target) => <li key={target.rootId} className={`scan-progress-${target.status}`}><strong>{target.rootPath}</strong><span>{scanTargetStatusLabel(target.status)}</span></li>)}</ul></>}
         {manualScan.status === "complete" && manualScan.outcomes.length === 0 && <p>没有可用的扫描结果。</p>}
         {manualScan.outcomes.length > 0 && <ul>{manualScan.outcomes.map((outcome) => <li key={outcome.rootId} className={`root-scan-outcome${outcome.error ? " failed" : outcome.issues.length > 0 ? " has-issues" : ""}`}>
           <div className="root-scan-summary"><strong>{outcome.rootPath}</strong><span>{outcome.error ? "扫描失败，列表可能已过期" : outcome.issues.length > 0 ? `扫描完成，部分结果（${outcome.issues.length} 个问题）` : "扫描完成"}</span></div>
@@ -446,10 +552,10 @@ export function RulesLibraryPage({ api }: RulesLibraryPageProps) {
           {outcome.issues.length > 0 && <ul className="root-scan-issues">{outcome.issues.slice(0, 20).map((issue, index) => <li key={`${issue.code}-${issue.relativePath ?? ""}-${index}`}>{issue.relativePath ? `${issue.relativePath}：` : ""}{issue.message}</li>)}{outcome.issues.length > 20 && <li>另有 {outcome.issues.length - 20} 个问题未展开。</li>}</ul>}
         </li>)}</ul>}
       </section>
-      {createOpen && <section className="create-panel" aria-labelledby="create-rule-title"><div className="create-panel-heading"><div><p className="eyebrow">NEW RULE FILE</p><h2 id="create-rule-title">新建规则</h2></div><button className="secondary-action" type="button" onClick={() => setCreateOpen(false)}>取消</button></div><div className="create-fields"><label>授权根目录<select value={createRootId} onChange={(event) => setCreateRootId(event.target.value)}>{roots.map((root) => <option key={root.id} value={root.id}>{root.path}</option>)}</select></label><label>相对目录<input value={createDirectory} onChange={(event) => setCreateDirectory(event.target.value)} placeholder=". 或例如 .agents/skills/review" /></label><label>格式<select value={createFormat} onChange={(event) => { const format = event.target.value as WritableRuleFormat; setCreateFormat(format); setCreateContent(ruleTemplate(format)); }}><option value="agents">AGENTS.md</option><option value="claude">CLAUDE.md</option><option value="skill">SKILL.md</option></select></label></div><p className="target-preview"><span>将创建</span><code>{targetPath(roots.find((root) => root.id === createRootId), createDirectory, createFormat)}</code></p><label className="content-field">初始内容<textarea className="rule-source create-source" value={createContent} onChange={(event) => setCreateContent(event.target.value)} /></label>{createError && <p className="write-error" role="alert">{createError}</p>}<button className="primary-action" type="button" disabled={creating || roots.length === 0 || createRootId === ""} onClick={() => void createRule()}>{creating ? "正在创建…" : "确认创建"}</button></section>}
+      {createOpen && <section className="create-panel" aria-labelledby="create-rule-title"><div className="create-panel-heading"><div><p className="eyebrow">NEW RULE FILE</p><h2 id="create-rule-title">新建规则</h2></div><button className="secondary-action" type="button" onClick={() => setCreateOpen(false)}>取消</button></div><div className="create-fields"><label>授权根目录<select value={createRootId} onChange={(event) => setCreateRootId(event.target.value)}>{availableRoots.map((root) => <option key={root.id} value={root.id}>{root.path}</option>)}</select></label><label>相对目录<input value={createDirectory} onChange={(event) => setCreateDirectory(event.target.value)} placeholder=". 或例如 .agents/skills/review" /></label><label>格式<select value={createFormat} onChange={(event) => { const format = event.target.value as WritableRuleFormat; setCreateFormat(format); setCreateContent(ruleTemplate(format)); }}><option value="agents">AGENTS.md</option><option value="claude">CLAUDE.md</option><option value="skill">SKILL.md</option></select></label></div><p className="target-preview"><span>将创建</span><code>{targetPath(availableRoots.find((root) => root.id === createRootId), createDirectory, createFormat)}</code></p><label className="content-field">初始内容<textarea className="rule-source create-source" value={createContent} onChange={(event) => setCreateContent(event.target.value)} /></label>{createError && <p className="write-error" role="alert">{createError}</p>}<button className="primary-action" type="button" disabled={creating || availableRoots.length === 0 || createRootId === ""} onClick={() => void createRule()}>{creating ? "正在创建…" : "确认创建"}</button></section>}
       {lastSyncRecord && <p className="sync-outcome" role="status">{syncOutcomeLabel(lastSyncRecord.status)}</p>}
       <div className="rules-layout"><div className="rule-list" aria-live="polite"><p className="rule-count">{visibleRules.length} 条规则</p>{visibleRules.length === 0 && <p className="empty-rules">没有匹配的规则。</p>}{visibleRules.map((rule) => <button key={rule.id} type="button" className={`rule-item ${selectedId === rule.id ? "selected" : ""}`} onClick={() => selectRule(rule.id)}><span className="rule-item-top"><strong>{rule.title}</strong><span className={`rule-status ${rule.toolStatus}`}>{ruleStatusLabel(rule.toolStatus)}</span></span><span className="rule-path">{rule.relativePath}</span><span className="rule-summary">{rule.summary}</span><span className="rule-tags"><span>{formatLabel[rule.format]}</span><span>根：{roots.find((root) => root.id === rule.rootId)?.path ?? rule.rootId}</span><span>指纹：{rule.contentVersion}</span></span></button>)}</div>
-        <aside className="rule-detail" aria-label="规则详情">{detailState.status === "idle" && <div className="detail-empty"><p className="eyebrow">DETAIL</p><h2>选择一条规则</h2><p>选择文件查看原文，按需进入编辑并显式保存。</p></div>}{detailState.status === "loading" && <div className="detail-empty"><p className="eyebrow">DETAIL</p><h2>正在读取原文</h2><p>尚未对文件作出更改。</p></div>}{detailState.status === "error" && <div className="detail-empty"><p className="eyebrow">DETAIL UNAVAILABLE</p><h2>无法读取规则原文</h2><p>会话可能已过期，或规则已不可用。</p><button className="retry-button" type="button" onClick={() => setDetailRequest((value) => value + 1)}>重新读取</button></div>}{detailState.status === "ready" && <><div className="detail-title-row"><div><p className="eyebrow">{editing ? "EDIT SOURCE" : "LOCAL SOURCE"}</p><h2>{detailState.detail.title}</h2></div>{editing ? <div className="detail-actions"><button className="secondary-action" type="button" disabled={saving} onClick={() => { setEditing(false); setDraft(detailState.detail.content); setConflict(null); setSaveError(""); }}>取消编辑</button><button className="primary-action" type="button" disabled={saving || conflict !== null || draft === detailState.detail.content} onClick={() => void saveDraft(detailState.detail)}>{saving ? "正在保存…" : "保存"}</button></div> : <div className="detail-actions"><button className="secondary-action" type="button" onClick={() => beginEdit(detailState.detail)}>编辑</button>{canConvertRule(detailState.detail.format) && <button className="secondary-action" type="button" onClick={() => setSyncOpen(true)}>转换 / 同步</button>}</div>}</div><dl className="rule-metadata"><dt>格式</dt><dd>{formatLabel[detailState.detail.format]}</dd><dt>路径</dt><dd>{detailState.detail.relativePath}</dd><dt>根目录</dt><dd>{roots.find((root) => root.id === detailState.detail.rootId)?.path ?? detailState.detail.rootId}</dd><dt>指纹</dt><dd>{detailState.detail.contentVersion}</dd><dt>工具状态</dt><dd>{ruleStatusLabel(detailState.detail.toolStatus)}</dd></dl>{editing ? <><textarea className="rule-source" value={draft} onChange={(event) => { setDraft(event.target.value); setSaveError(""); }} aria-label={`${detailState.detail.title} 编辑内容`} /><p className="draft-status">{draft === detailState.detail.content ? "没有未保存的修改" : "草稿尚未保存"}</p>{conflict && <section className="conflict-panel" role="alert"><h3>磁盘文件已变化</h3><p>保存时发现文件版本已更新。你的草稿仍保留；可重新载入磁盘内容，或复制草稿后自行处理。</p><div className="detail-actions"><button className="secondary-action" type="button" onClick={() => void reloadDiskContent()}>重新载入磁盘内容</button><button className="secondary-action" type="button" onClick={() => void copyDraft()}>{copiedDraft ? "已复制草稿" : "复制草稿"}</button></div><p className="disk-version">磁盘版本：{conflict.contentVersion}</p></section>}{saveError && <p className="write-error" role="alert">{saveError}</p>}</> : <textarea className="rule-source" value={detailState.detail.content} readOnly aria-label={`${detailState.detail.title} 原文`} />}{syncOpen && !editing && <SyncPreviewPanel key={detailState.detail.id} api={api} source={detailState.detail} roots={roots} onCancel={() => setSyncOpen(false)} onComplete={(record) => { setLastSyncRecord(record); setSyncOpen(false); void api.getRules().then(setRules, () => undefined); }} onReloadSource={reloadSourceForSync} onConfirmSettled={refreshSyncRecords} />}</>}</aside>
+        <aside className="rule-detail" aria-label="规则详情">{detailState.status === "idle" && <div className="detail-empty"><p className="eyebrow">DETAIL</p><h2>选择一条规则</h2><p>选择文件查看原文，按需进入编辑并显式保存。</p></div>}{detailState.status === "loading" && <div className="detail-empty"><p className="eyebrow">DETAIL</p><h2>正在读取原文</h2><p>尚未对文件作出更改。</p></div>}{detailState.status === "error" && <div className="detail-empty"><p className="eyebrow">DETAIL UNAVAILABLE</p><h2>无法读取规则原文</h2><p>会话可能已过期，或规则已不可用。</p><button className="retry-button" type="button" onClick={() => setDetailRequest((value) => value + 1)}>重新读取</button></div>}{detailState.status === "ready" && <><div className="detail-title-row"><div><p className="eyebrow">{editing ? "EDIT SOURCE" : "LOCAL SOURCE"}</p><h2>{detailState.detail.title}</h2></div>{editing ? <div className="detail-actions"><button className="secondary-action" type="button" disabled={saving} onClick={() => { setEditing(false); setDraft(detailState.detail.content); setConflict(null); setSaveError(""); }}>取消编辑</button><button className="primary-action" type="button" disabled={saving || conflict !== null || draft === detailState.detail.content || draftValidation === null || draftValidation.error !== null} onClick={() => void saveDraft(detailState.detail)}>{saving ? "正在保存…" : "保存"}</button></div> : <div className="detail-actions"><button className="secondary-action" type="button" onClick={() => beginEdit(detailState.detail)}>编辑</button>{canConvertRule(detailState.detail.format) && <button className="secondary-action" type="button" onClick={() => setSyncOpen(true)}>转换 / 同步</button>}</div>}</div><dl className="rule-metadata"><dt>格式</dt><dd>{formatLabel[detailState.detail.format]}</dd><dt>路径</dt><dd>{detailState.detail.relativePath}</dd><dt>根目录</dt><dd>{roots.find((root) => root.id === detailState.detail.rootId)?.path ?? detailState.detail.rootId}</dd><dt>指纹</dt><dd>{detailState.detail.contentVersion}</dd><dt>工具状态</dt><dd>{ruleStatusLabel(detailState.detail.toolStatus)}</dd></dl>{editing ? <><RuleDraftEditor format={detailState.detail.format} value={draft} disabled={saving} onChange={(value) => { setDraft(value); setSaveError(""); }} /><p className="draft-status">{draft === detailState.detail.content ? "没有未保存的修改" : "草稿尚未保存"}</p>{conflict && <section className="conflict-panel" role="alert"><h3>磁盘文件已变化</h3><p>保存时发现文件版本已更新。你的草稿仍保留；可重新载入磁盘内容，或复制草稿后自行处理。</p><div className="detail-actions"><button className="secondary-action" type="button" onClick={() => void reloadDiskContent()}>重新载入磁盘内容</button><button className="secondary-action" type="button" onClick={() => void copyDraft()}>{copiedDraft ? "已复制草稿" : "复制草稿"}</button></div><p className="disk-version">磁盘版本：{conflict.contentVersion}</p></section>}{saveError && <p className="write-error" role="alert">{saveError}</p>}</> : <textarea className="rule-source" value={detailState.detail.content} readOnly aria-label={`${detailState.detail.title} 原文`} />}{syncOpen && !editing && <SyncPreviewPanel key={detailState.detail.id} api={api} source={detailState.detail} roots={availableRoots} onCancel={() => setSyncOpen(false)} onComplete={(record) => { setLastSyncRecord(record); setSyncOpen(false); void api.getRules().then(setRules, () => undefined); }} onReloadSource={reloadSourceForSync} onConfirmSettled={refreshSyncRecords} />}</>}</aside>
       </div>
       {syncRecordsError && <div><p className="write-error" role="alert">{syncRecordsError}</p><button className="retry-button" type="button" onClick={refreshSyncRecords}>重试读取同步记录</button></div>}
       {syncRecords && <SyncRecordsView records={syncRecords} />}</>}

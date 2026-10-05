@@ -71,7 +71,7 @@ export class RuleSessionStore {
     for (const session of sessions) {
       if (session.expiresAt === undefined || session.expiresAt <= this.epochNow()) continue;
       const persistedRootIds = session.rootIds.filter((id) => retainedRootIds.has(id));
-      if (persistedRootIds.length) {
+      if (persistedRootIds.length || session.rootIds.length === 0) {
         const rootIds = persistedRootIds.filter((id) => validRootIds.has(id));
         this.sessions.set(session.tokenHash, { id: session.id, rootIds: new Set(rootIds), persistedRootIds: new Set(persistedRootIds), expiresAt: session.expiresAt });
       }
@@ -96,6 +96,59 @@ export class RuleSessionStore {
   getSessionId(request: IncomingMessage): string | null {
     const token = sessionCredential(request);
     return token === null ? null : this.lookup(token)?.id ?? null;
+  }
+
+  getGrantedRootIds(request: IncomingMessage): string[] {
+    const token = sessionCredential(request);
+    const session = token === null ? undefined : this.lookup(token);
+    return session === undefined ? [] : [...session.persistedRootIds];
+  }
+
+  isRootGranted(request: IncomingMessage, rootId: string): boolean {
+    const token = sessionCredential(request);
+    return token !== null && (this.lookup(token)?.persistedRootIds.has(rootId) ?? false);
+  }
+
+  hasOtherSessionGrant(request: IncomingMessage, rootId: string): boolean {
+    const token = sessionCredential(request);
+    const session = token === null ? undefined : this.lookup(token);
+    return session !== undefined && [...this.sessions.values()].some((candidate) => candidate !== session && candidate.persistedRootIds.has(rootId));
+  }
+
+  async grantRoot(request: IncomingMessage, rootId: string): Promise<boolean> {
+    const token = sessionCredential(request);
+    const session = token === null ? undefined : this.lookup(token);
+    if (session === undefined || session.rootIds.has(rootId)) return false;
+    const previousRootIds = session.rootIds;
+    const previousPersistedRootIds = session.persistedRootIds;
+    session.rootIds = new Set(previousRootIds).add(rootId);
+    session.persistedRootIds = new Set(previousPersistedRootIds).add(rootId);
+    try { await this.persistSessions?.(this.exportPersistedSessions()); }
+    catch (error) {
+      session.rootIds = previousRootIds;
+      session.persistedRootIds = previousPersistedRootIds;
+      throw error;
+    }
+    return true;
+  }
+
+  async revokeRoot(request: IncomingMessage, rootId: string): Promise<boolean> {
+    const token = sessionCredential(request);
+    const session = token === null ? undefined : this.lookup(token);
+    if (session === undefined || !session.persistedRootIds.has(rootId)) return false;
+    const previousRootIds = session.rootIds;
+    const previousPersistedRootIds = session.persistedRootIds;
+    session.rootIds = new Set(previousRootIds);
+    session.rootIds.delete(rootId);
+    session.persistedRootIds = new Set(previousPersistedRootIds);
+    session.persistedRootIds.delete(rootId);
+    try { await this.persistSessions?.(this.exportPersistedSessions()); }
+    catch (error) {
+      session.rootIds = previousRootIds;
+      session.persistedRootIds = previousPersistedRootIds;
+      throw error;
+    }
+    return true;
   }
 
   canBootstrap(request: IncomingMessage): boolean {

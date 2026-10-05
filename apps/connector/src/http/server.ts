@@ -5,7 +5,7 @@ import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 
-import { createEnvelope, type CreateRuleRequest, type CreateSyncPreviewRequest, type HarnessReport, type RuleFormat, type UpdateRuleRequest } from "@skillstudio/contracts";
+import { CONTRACT_SCHEMA_VERSION, createEnvelope, type CreateRuleRequest, type CreateSyncPreviewRequest, type HarnessReport, type RuleFormat, type UpdateRuleRequest } from "@skillstudio/contracts";
 
 import {
   createHarnessesService,
@@ -197,6 +197,11 @@ function writeRuleError(response: import("node:http").ServerResponse, requestId:
   });
 }
 
+function parseAddRootRequest(value: unknown): string | null {
+  if (!isRecord(value) || Object.keys(value).some((key) => key !== "path") || typeof value.path !== "string") return null;
+  return value.path.trim() === "" ? null : value.path.trim();
+}
+
 function writeScanError(response: import("node:http").ServerResponse, requestId: string, error: unknown): void {
   if (!(error instanceof RuleRepositoryError)) {
     writeJson(response, 500, { code: "INTERNAL", message: "The connector could not scan the rule root.", requestId });
@@ -373,9 +378,102 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
           : invalidRuleQuery(id));
         return;
       }
-      writeJson(response, 201, createEnvelope(id, { roots: registration!.scans.map((scan) => scan.root) }), {
+      writeJson(response, 201, createEnvelope(id, { roots: registration!.scans.map((scan) => ({ ...scan.root, availability: "available" as const })) }), {
         "Set-Cookie": `${SESSION_COOKIE_NAME}=${sessionToken!}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=${SESSION_COOKIE_MAX_AGE_SECONDS}`,
       });
+      return;
+    }
+
+    if (pathname === "/api/roots" && request.method === "POST") {
+      if (!isRuleSessionAuthorized(request) || sessions.getSessionId(request) === null) {
+        writeJson(response, 401, unauthorized(id));
+        return;
+      }
+      if ([...url.searchParams].length > 0) { writeJson(response, 400, invalidRuleQuery(id)); return; }
+      let body: unknown;
+      try { body = await readJsonBody(request); } catch (error) {
+        writeJson(response, error instanceof Error && error.message === "body too large" ? 413 : 400,
+          error instanceof Error && error.message === "body too large"
+            ? { code: "LIMIT_EXCEEDED", message: "目录请求超过大小限制。", requestId: id }
+            : invalidRuleQuery(id));
+        return;
+      }
+      const rootPath = parseAddRootRequest(body);
+      if (rootPath === null || !path.isAbsolute(rootPath)) { writeJson(response, 400, invalidRuleQuery(id)); return; }
+      const previousUnavailableGrants = [...temporarilyUnavailableGrants];
+      let registration: Awaited<ReturnType<typeof addBootstrapRoots>> | undefined;
+      let persistenceAttempted = false;
+      try {
+        registration = await addBootstrapRoots(rules, [rootPath], [], suggestions,
+          options.afterCandidateInspectionForTests, temporarilyUnavailableGrants);
+        const scan = registration.scans[0];
+        if (scan === undefined || registration.rootIds.length !== 1) throw new RuleRepositoryError("INVALID_REQUEST", "目录授权请求无效。");
+        persistenceAttempted = true;
+        if (!await sessions.grantRoot(request, scan.root.id)) {
+          throw new RuleRepositoryError("INVALID_REQUEST", "该目录已在当前会话中授权。");
+        }
+        writeJson(response, 201, createEnvelope(id, {
+          ...scan,
+          root: { ...scan.root, availability: "available" },
+        }));
+      } catch (error) {
+        if (registration !== undefined) {
+          await rollbackRoots(rules, registration.addedRootIds);
+          temporarilyUnavailableGrants = previousUnavailableGrants;
+        }
+        if (persistenceAttempted && !(error instanceof RuleRepositoryError)) {
+          writeJson(response, 503, { code: "STATE_UNAVAILABLE", message: "授权状态暂时无法持久保存，请重试。", requestId: id });
+          return;
+        }
+        writeRuleError(response, id, error);
+      }
+      return;
+    }
+
+    const revokeRootId = pathname.match(/^\/api\/roots\/([^/]+)$/)?.[1];
+    if (revokeRootId !== undefined && request.method === "DELETE") {
+      if (!isRuleSessionAuthorized(request) || sessions.getSessionId(request) === null) {
+        writeJson(response, 401, unauthorized(id));
+        return;
+      }
+      if ([...url.searchParams].length > 0) { writeJson(response, 400, invalidRuleQuery(id)); return; }
+      let decodedRootId: string;
+      try { decodedRootId = decodeURIComponent(revokeRootId); } catch {
+        writeJson(response, 400, invalidRuleQuery(id));
+        return;
+      }
+      if (!sessions.isRootGranted(request, decodedRootId)) { writeJson(response, 404, notFound(id)); return; }
+
+      const previousUnavailableGrants = [...temporarilyUnavailableGrants];
+      const activeGrant = rules.exportRootGrants().find(({ id: rootId }) => rootId === decodedRootId);
+      const unavailableGrant = temporarilyUnavailableGrants.find(({ id: rootId }) => rootId === decodedRootId);
+      const removeSharedRoot = !sessions.hasOtherSessionGrant(request, decodedRootId);
+      let repositoryRootRemoved = false;
+      if (removeSharedRoot && activeGrant !== undefined) {
+        try { await rules.removeRoot(decodedRootId); repositoryRootRemoved = true; }
+        catch (error) { writeRuleError(response, id, error); return; }
+      }
+      if (removeSharedRoot && unavailableGrant !== undefined) {
+        temporarilyUnavailableGrants = temporarilyUnavailableGrants.filter(({ id: rootId }) => rootId !== decodedRootId);
+      }
+      try {
+        if (!await sessions.revokeRoot(request, decodedRootId)) { writeJson(response, 404, notFound(id)); return; }
+        writeJson(response, 200, createEnvelope(id, { rootId: decodedRootId }));
+      } catch {
+        temporarilyUnavailableGrants = previousUnavailableGrants;
+        if (repositoryRootRemoved && activeGrant !== undefined) {
+          const restored = await rules.restoreRootsDetailed([activeGrant]);
+          temporarilyUnavailableGrants = [...temporarilyUnavailableGrants, ...restored.temporarilyUnavailable];
+        }
+        if (stateStore) {
+          const currentSessions = sessions.exportPersistedSessions();
+          const activeSessionIds = new Set(currentSessions.map(({ id: sessionId }) => sessionId));
+          const reconciled = { roots: exportRootGrants(), sessions: currentSessions,
+            syncRecords: sync.exportPersistedHistory().filter(({ sessionId }) => activeSessionIds.has(sessionId)) };
+          try { await stateStore.save(reconciled); } catch { /* Keep the in-memory authorization state and report the persistence failure. */ }
+        }
+        writeJson(response, 503, { code: "STATE_UNAVAILABLE", message: "授权状态暂时无法持久保存，目录授权未更改。", requestId: id });
+      }
       return;
     }
 
@@ -551,7 +649,16 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
 
     if (pathname === "/api/session") {
       if (!isRuleSessionAuthorized(request)) { writeJson(response, 401, unauthorized(id)); return; }
-      const roots = rules.listRoots().filter(({ id: rootId }) => isRuleRootAuthorized(request, rootId));
+      if ([...url.searchParams].length > 0) { writeJson(response, 400, invalidRuleQuery(id)); return; }
+      const activeRoots = new Map(rules.listRoots().map((root) => [root.id, root]));
+      const roots = exportRootGrants()
+        .filter(({ id: rootId }) => sessions.isRootGranted(request, rootId))
+        .map(({ id: rootId, path: rootPath }) => ({
+          schemaVersion: CONTRACT_SCHEMA_VERSION,
+          id: rootId,
+          path: rootPath,
+          availability: isRuleRootAuthorized(request, rootId) && activeRoots.has(rootId) ? "available" as const : "unavailable" as const,
+        }));
       writeJson(response, 200, createEnvelope(id, { roots }));
       return;
     }

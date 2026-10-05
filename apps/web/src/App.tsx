@@ -110,7 +110,7 @@ export function App() {
   const [reports, setReports] = useState<HarnessReport[] | null>(null);
   const [unavailable, setUnavailable] = useState(false);
   const [requestVersion, setRequestVersion] = useState(0);
-  const [page, setPage] = useState<"harness" | "rules" | "adapters">("harness");
+  const [page, setPage] = useState<"harness" | "rules" | "adapters">("rules");
   const rulesApi = useMemo(() => createConnectorSessionClient(fetch, connectorBaseUrl), []);
 
   useEffect(() => {
@@ -140,7 +140,7 @@ export function App() {
           <span><strong>SkillStudio</strong><small>Evidence Console</small></span>
         </a>
         <nav>
-          <a className={`nav-item ${page === "harness" ? "active" : ""}`} href="#workspace" onClick={() => setPage("harness")}><span aria-hidden="true">◫</span> 工作台</a>
+          <a className="nav-item" href="#workspace" onClick={() => setPage("harness")}><span aria-hidden="true">◫</span> 工作台</a>
           <a className={`nav-item ${page === "harness" ? "active" : ""}`} href="#matrix" onClick={() => setPage("harness")}><span aria-hidden="true">◌</span> Harness 能力</a>
           <a className={`nav-item ${page === "rules" ? "active" : ""}`} href="#rules" onClick={(event) => { event.preventDefault(); setPage("rules"); }}><span aria-hidden="true">▤</span> 规则库</a>
           <a className={`nav-item ${page === "adapters" ? "active" : ""}`} href="#adapters" onClick={(event) => { event.preventDefault(); setPage("adapters"); }}><span aria-hidden="true">◎</span> 工具适配器</a>

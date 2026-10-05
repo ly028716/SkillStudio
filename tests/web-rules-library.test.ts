@@ -302,6 +302,9 @@ test("sync records show newest first with paths, formats, status and failure rea
   assert.match(markup, /CLAUDE\.md/);
   assert.match(markup, /同步失败/);
   assert.match(markup, /目标文件已写入/);
+  assert.match(markup, /Connector 重启后可恢复/);
+  assert.match(markup, /会话过期后清除/);
+  assert.doesNotMatch(markup, /Connector 重启后清空/);
   assert.match(markup, /目标版本变化/);
   assert.doesNotMatch(markup, /private body sentinel|工具已加载/);
 });

@@ -164,6 +164,70 @@ test("rescans an authorized root and rejects scans outside the paired roots", as
   });
 });
 
+test("adds and revokes authorized roots without deleting their files or ending an empty session", async () => {
+  const firstRoot = await mkdtemp(path.join(tmpdir(), "skillstudio-managed-root-first-"));
+  const secondRoot = await mkdtemp(path.join(tmpdir(), "skillstudio-managed-root-second-"));
+  const stateDirectory = await mkdtemp(path.join(tmpdir(), "skillstudio-managed-root-state-"));
+  await writeFile(path.join(firstRoot, "AGENTS.md"), "# First root", "utf8");
+  const secondRulePath = path.join(secondRoot, "SKILL.md");
+  await writeFile(secondRulePath, "---\nname: second\ndescription: Second root\n---\n\n# Second root", "utf8");
+  const stateStore = new ConnectorStateStore(stateDirectory);
+  let connector = createConnectorServer({ port: 0, requestId: () => "request-123", bootstrapToken: "bootstrap-123", stateStore });
+  await connector.restore();
+  let port = await connector.listen();
+  let baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const paired = await fetch(`${baseUrl}/api/bootstrap`, {
+      method: "POST",
+      headers: { Authorization: "Bearer bootstrap-123", "Content-Type": "application/json" },
+      body: JSON.stringify({ roots: [firstRoot] }),
+    });
+    assert.equal(paired.status, 201);
+    const cookie = paired.headers.get("set-cookie")?.split(";", 1)[0];
+    assert.ok(cookie);
+    const headers = { Cookie: cookie!, "Content-Type": "application/json" };
+
+    const initial = await fetch(`${baseUrl}/api/session`, { headers });
+    assert.deepEqual((await initial.json() as { data: { roots: unknown[] } }).data.roots.map((root) => (root as { path: string }).path), [firstRoot]);
+
+    const added = await fetch(`${baseUrl}/api/roots`, { method: "POST", headers, body: JSON.stringify({ path: secondRoot }) });
+    assert.equal(added.status, 201);
+    const addedData = (await added.json() as { data: { root: { id: string; availability: string }; rules: RuleSummary[] } }).data;
+    assert.equal(addedData.root.availability, "available");
+    assert.equal(addedData.rules.length, 1);
+
+    const listed = await fetch(`${baseUrl}/api/session`, { headers });
+    const listedRoots = (await listed.json() as { data: { roots: Array<{ id: string; path: string }> } }).data.roots;
+    assert.equal(listedRoots.length, 2);
+    const revoked = await fetch(`${baseUrl}/api/roots/${encodeURIComponent(addedData.root.id)}`, { method: "DELETE", headers });
+    assert.equal(revoked.status, 200);
+    assert.equal((await readFile(secondRulePath, "utf8")).includes("# Second root"), true);
+
+    const revokeLast = await fetch(`${baseUrl}/api/roots/${encodeURIComponent(listedRoots[0]!.id)}`, { method: "DELETE", headers });
+    assert.equal(revokeLast.status, 200);
+    const emptySession = await fetch(`${baseUrl}/api/session`, { headers });
+    assert.equal(emptySession.status, 200);
+    assert.deepEqual((await emptySession.json() as { data: { roots: unknown[] } }).data.roots, []);
+
+    await connector.close();
+    connector = createConnectorServer({ port: 0, requestId: () => "request-123", stateStore });
+    await connector.restore();
+    port = await connector.listen();
+    baseUrl = `http://127.0.0.1:${port}`;
+    const restoredEmptySession = await fetch(`${baseUrl}/api/session`, { headers });
+    assert.equal(restoredEmptySession.status, 200);
+    assert.deepEqual((await restoredEmptySession.json() as { data: { roots: unknown[] } }).data.roots, []);
+
+    const readded = await fetch(`${baseUrl}/api/roots`, { method: "POST", headers, body: JSON.stringify({ path: secondRoot }) });
+    assert.equal(readded.status, 201);
+  } finally {
+    await connector.close();
+    await rm(firstRoot, { recursive: true, force: true });
+    await rm(secondRoot, { recursive: true, force: true });
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+});
+
 test("returns an authenticated rule detail and NOT_FOUND for an unknown id", async () => {
   await withRules(async (rules, _summaries, detail) => {
     await withConnector(async (baseUrl) => {

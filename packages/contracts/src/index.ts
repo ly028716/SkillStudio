@@ -1,4 +1,5 @@
 export const CONTRACT_SCHEMA_VERSION = "2026-09-10" as const;
+export const MAX_RULE_BYTES = 1024 * 1024;
 
 export type HarnessKind = "codex" | "hermes" | "deepseek";
 
@@ -78,6 +79,7 @@ export interface RuleRoot {
   schemaVersion: typeof CONTRACT_SCHEMA_VERSION;
   id: string;
   path: string;
+  availability?: "available" | "unavailable";
 }
 
 export interface RuleSummary {

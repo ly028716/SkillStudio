@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { link, lstat, mkdir, open, readdir, realpath, rename, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 
-import { CONTRACT_SCHEMA_VERSION, type CreateRuleRequest, type RuleDetail, type RuleFormat, type RuleRoot, type RuleScanIssue, type RuleScanResult, type RuleSummary, type RuleWriteConflict, type UpdateRuleRequest } from "@skillstudio/contracts";
+import { CONTRACT_SCHEMA_VERSION, MAX_RULE_BYTES, type CreateRuleRequest, type RuleDetail, type RuleFormat, type RuleRoot, type RuleScanIssue, type RuleScanResult, type RuleSummary, type RuleWriteConflict, type UpdateRuleRequest } from "@skillstudio/contracts";
 
 import { classifyRuleFile, getRuleToolStatus, summarizeRuleContent, type RuleRootDiscoveryProfile } from "./formats.js";
 import type { PersistedRootGrant } from "../state/store.js";
@@ -11,7 +11,6 @@ import type { PersistedRootGrant } from "../state/store.js";
 const MAX_RULES = 10_000;
 const MAX_VISITED_ENTRIES = 50_000;
 const MAX_DEPTH = 32;
-const MAX_RULE_BYTES = 1024 * 1024;
 const SKIPPED_DIRECTORIES = new Set([".git", "node_modules"]);
 
 interface RootState {

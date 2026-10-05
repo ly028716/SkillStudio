@@ -75,7 +75,7 @@ function validateSnapshot(value: unknown, now: number): { snapshot: ConnectorSta
       || typeof candidate.id !== "string" || candidate.id.length === 0
       || typeof candidate.tokenHash !== "string" || !/^[a-f0-9]{64}$/.test(candidate.tokenHash)
       || (candidate.expiresAt !== undefined && (typeof candidate.expiresAt !== "number" || !Number.isSafeInteger(candidate.expiresAt) || candidate.expiresAt <= 0))
-      || !Array.isArray(candidate.rootIds) || candidate.rootIds.length === 0
+      || !Array.isArray(candidate.rootIds)
       || !candidate.rootIds.every((id) => typeof id === "string" && rootIds.has(id))) throw new Error("Connector state contains an invalid session grant.");
     if (sessionIds.has(candidate.id) || hashes.has(candidate.tokenHash) || new Set(candidate.rootIds).size !== candidate.rootIds.length) throw new Error("Connector state contains duplicate session grants.");
     sessionIds.add(candidate.id);

@@ -1,13 +1,13 @@
 # SkillStudio 文档索引
 
-更新日期：2026-10-03。
+更新日期：2026-10-05。
 
 ## 当前产品规格
 
 1. [多工具个人规则工作台](superpowers/specs/2026-09-28-multitool-personal-rules-workbench.md)：当前 MVP 的目标用户、核心任务、工具适配器、转换与同步范围。
 2. [规则编辑与安全写入设计](superpowers/specs/2026-09-29-rule-editing-and-safe-write-design.md)：创建、显式保存、冲突恢复和文件系统边界。
 3. [规则安全写入实施计划](superpowers/plans/2026-09-29-rule-editing-and-safe-write.md)：契约、仓库、API、Web 与文档任务。
-4. [规则格式转换与确认同步设计](superpowers/specs/2026-09-29-rule-conversion-and-confirmed-sync-design.md)：已实现的三格式转换、一次性预览、版本保护和会话内同步记录，以及可移植 Node 文件系统 API 的残余竞态与硬链接限制。
+4. [规则格式转换与确认同步设计](superpowers/specs/2026-09-29-rule-conversion-and-confirmed-sync-design.md)：已实现的三格式转换、一次性预览、版本保护、跨 Connector 重启恢复的会话同步历史，以及可移植 Node 文件系统 API 的残余竞态与硬链接限制。
 5. [规则转换与确认同步实施计划](superpowers/plans/2026-09-29-rule-conversion-and-confirmed-sync.md)：转换器、目标仓库、预览服务、HTTP 与 Web 任务。
 6. [Claude Code 与 Codex 宿主规则发现设计](superpowers/specs/2026-10-03-host-specific-rule-discovery-design.md)：标准用户目录候选、显式授权及 Claude 自定义规则发现。
 7. [宿主规则发现实施计划](superpowers/plans/2026-10-03-host-specific-rule-discovery.md)：候选查询、授权根范围、Claude Rules、配对界面、适配器证据与发布验证。

@@ -52,7 +52,7 @@ export function SyncRecordsView({ records }: { records: SyncRecord[] }) {
   const newestFirst = [...records].sort((a, b) => Date.parse(b.time) - Date.parse(a.time));
   return <section className="create-panel" aria-label="最近同步记录">
     <div className="create-panel-heading"><div><p className="eyebrow">SYNC HISTORY</p><h2>最近同步记录</h2></div></div>
-    <p className="sync-source">仅保留本次配对会话最近 100 条；Connector 重启后清空。记录只描述目标文件状态，不验证工具是否加载。</p>
+    <p className="sync-source">每个配对会话最多保留最近 100 条，保存在 Connector 本机数据目录，Connector 重启后可恢复；会话过期后清除。持久化记录不含规则正文或标题，只描述目标文件状态，不验证工具是否加载。撤销目录或目录身份变化后，涉及该目录的记录不再显示。清除浏览器 Cookie 后，只有重新授权原完整目录集合且路径和文件系统身份未变，才能恢复原历史。</p>
     {newestFirst.length === 0 ? <p className="empty-rules">暂无同步记录。</p> :
       <ol className="sync-records">{newestFirst.map((record) => <li key={record.id} className="sync-record">
         <time dateTime={record.time}>{record.time}</time>

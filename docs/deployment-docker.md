@@ -43,7 +43,7 @@ docker compose up -d --force-recreate connector
 
 Docker Desktop 必须能访问仓库所在磁盘和 `SKILLSTUDIO_HOST_HOME`。规则候选只检查目录是否存在，只有用户在页面明确勾选并配对后才扫描。若宿主配置目录尚不存在，Compose 的 bind mount 会创建空目录；目录可在候选中显示为可用，但只有用户明确授权后才会扫描。
 
-Connector 的会话摘要、根目录身份和最近 100 条同步记录存放在命名卷 `skillstudio-data` 的 `/var/lib/skillstudio`。规则正文不复制到该卷。`docker compose down` 或容器重建保留授权和历史；根目录重启恢复时必须匹配原规范路径及文件系统身份。暂时不可用的根目录不会进入活动授权，但其待复验记录和历史会保留；路径被替换、目录身份改变或授权会话过期时，相关授权与历史会被清除。根目录恢复可用后重启 Connector，会按原身份复验并恢复可见历史。
+Connector 的会话摘要、根目录身份和每个配对会话最近 100 条同步记录存放在命名卷 `skillstudio-data` 的 `/var/lib/skillstudio`。持久化记录不含规则正文或标题，会话过期后连同记录清除。规则正文不复制到该卷。`docker compose down` 或容器重建保留授权和历史；根目录重启恢复时必须匹配原规范路径及文件系统身份。暂时不可用的根目录不会进入活动授权，但其待复验记录和历史会保留；撤销目录时相关记录不再显示，路径被替换或目录身份改变时相关授权与历史会被清除。Cookie 丢失后，重新配对必须授权原完整目录集合且每个路径的文件系统身份一致，才可恢复原历史。删除 `skillstudio-data` 卷会清除授权和同步历史。
 
 浏览器 Cookie 被清除后，保留 `.env` 中的 token，重启 Connector 并重新选择之前完整的根目录集合：
 

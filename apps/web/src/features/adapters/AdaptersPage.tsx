@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 
 import type { RuleFormat, ToolAdapterCapability, ToolAdapterCapabilityKey, ToolAdapterCapabilityStatus, ToolAdapterReport } from "@skillstudio/contracts";
 import { getToolAdapters } from "../../api/client.js";
+import { adapterEvidenceMeta } from "./evidence-labels.js";
 
 const statusMeta: Record<ToolAdapterCapabilityStatus, { label: string; tone: string }> = {
   supported: { label: "支持", tone: "ready" },
@@ -25,9 +26,10 @@ function EvidenceList({ capability }: { capability: ToolAdapterCapability }) {
   if (capability.evidence.length === 0) return <p className="adapter-no-evidence">暂无证据。此项保持待验证，不推断支持。</p>;
   return <ul className="adapter-evidence">
     {capability.evidence.map((item, index) => <li key={`${item.source}-${index}`}>
-      <p>{item.claim}</p>
-      <span>{item.kind === "official_documentation" ? "官方文档" : item.kind === "implementation" ? "当前实现" : "人工标记"} · </span>
-      {item.url === undefined ? <span>{item.source}</span> : <a href={item.url} target="_blank" rel="noreferrer">{item.source}</a>}
+      <div className="adapter-evidence-heading"><span className={`adapter-evidence-kind ${item.kind}`}>{adapterEvidenceMeta(item.kind).label}</span>
+        <span className="adapter-evidence-source">来源：{item.url === undefined ? item.source : <a href={item.url} target="_blank" rel="noreferrer">{item.source}</a>}</span></div>
+      <p className="adapter-evidence-claim">{item.claim}</p>
+      <p className="adapter-evidence-scope">{adapterEvidenceMeta(item.kind).scope}</p>
     </li>)}
   </ul>;
 }

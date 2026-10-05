@@ -190,7 +190,8 @@ function isRuleRoot(value: unknown): value is RuleRoot {
   return isRecord(value)
     && value.schemaVersion === CONTRACT_SCHEMA_VERSION
     && typeof value.id === "string"
-    && typeof value.path === "string";
+    && typeof value.path === "string"
+    && (value.availability === undefined || value.availability === "available" || value.availability === "unavailable");
 }
 
 function isRuleScanIssue(value: unknown): value is RuleScanIssue {
@@ -374,6 +375,8 @@ export interface ConnectorSessionClient {
   restoreSession(): Promise<RuleRoot[]>;
   getRoots(): RuleRoot[];
   getRules(options?: GetRulesOptions): Promise<RuleSummary[]>;
+  addRoot(rootPath: string): Promise<RuleScanResult>;
+  revokeRoot(rootId: string): Promise<void>;
   scanRoot(rootId: string): Promise<RuleScanResult>;
   getRule(id: string): Promise<RuleDetail>;
   createRule(request: CreateRuleRequest): Promise<RuleDetail>;
@@ -420,7 +423,7 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
     }
   }
 
-  async function syncData<T>(path: string, validator: (value: unknown) => value is T, body?: unknown, method: "GET" | "POST" = body === undefined ? "GET" : "POST"): Promise<T> {
+  async function syncData<T>(path: string, validator: (value: unknown) => value is T, body?: unknown, method: "GET" | "POST" | "DELETE" = body === undefined ? "GET" : "POST"): Promise<T> {
     try {
       const response = await fetchImpl(`${resolveConnectorBaseUrl(baseUrl)}${path}`, {
         method,
@@ -482,7 +485,7 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
         if (!isEnvelope(envelope) || !isRecord(envelope.data) || !Array.isArray(envelope.data.roots) || !envelope.data.roots.every(isRuleRoot)) {
           throw new ConnectorUnavailableError();
         }
-        if (generation === sessionGeneration) authorizedRoots = envelope.data.roots;
+        if (generation === sessionGeneration) authorizedRoots = envelope.data.roots.map((root) => ({ ...root, availability: "available" }));
         return [...authorizedRoots];
       } catch (error) {
         if (error instanceof ConnectorUnavailableError || error instanceof PairingRequestError) throw error;
@@ -516,6 +519,17 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
     },
     getRules(options = {}) {
       return getRuleData(fetchImpl, baseUrl, rulePath(options), (value): value is RuleSummary[] => Array.isArray(value) && value.every(isRuleSummary));
+    },
+    async addRoot(rootPath) {
+      const result = await syncData("/api/roots", isRuleScanResult, { path: rootPath });
+      const root = { ...result.root, availability: "available" as const };
+      authorizedRoots = [...authorizedRoots.filter((item) => item.id !== root.id), root];
+      return { ...result, root };
+    },
+    async revokeRoot(rootId) {
+      const isRevocation = (value: unknown): value is { rootId: string } => isRecord(value) && value.rootId === rootId;
+      await syncData(`/api/roots/${encodeURIComponent(rootId)}`, isRevocation, undefined, "DELETE");
+      authorizedRoots = authorizedRoots.filter((root) => root.id !== rootId);
     },
     scanRoot(rootId) {
       return syncData(`/api/roots/${encodeURIComponent(rootId)}/scan`, isRuleScanResult, undefined, "POST");
