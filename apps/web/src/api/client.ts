@@ -342,7 +342,7 @@ export interface GetRulesOptions {
 async function getRuleData<T>(fetchImpl: typeof fetch, baseUrl: string, path: string, validator: (value: unknown) => value is T): Promise<T> {
   try {
     const response = await fetchImpl(`${resolveConnectorBaseUrl(baseUrl)}${path}`, {
-      credentials: "same-origin",
+      credentials: resolveConnectorBaseUrl(baseUrl) ? "include" : "same-origin",
       headers: {
         Accept: "application/json",
       },
@@ -401,7 +401,7 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
     try {
       const response = await fetchImpl(`${resolveConnectorBaseUrl(baseUrl)}${path}`, {
         method,
-        credentials: "same-origin",
+        credentials: resolveConnectorBaseUrl(baseUrl) ? "include" : "same-origin",
         headers: {
           Accept: "application/json",
           "Content-Type": "application/json",
@@ -427,7 +427,7 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
     try {
       const response = await fetchImpl(`${resolveConnectorBaseUrl(baseUrl)}${path}`, {
         method,
-        credentials: "same-origin",
+        credentials: resolveConnectorBaseUrl(baseUrl) ? "include" : "same-origin",
         headers: { Accept: "application/json", ...(body === undefined ? {} : { "Content-Type": "application/json" }),
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -449,7 +449,7 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
       try {
         const response = await fetchImpl(`${resolveConnectorBaseUrl(baseUrl)}/api/root-suggestions`, {
           method: "POST",
-          credentials: "same-origin",
+          credentials: resolveConnectorBaseUrl(baseUrl) ? "include" : "same-origin",
           headers: { Accept: "application/json", Authorization: `Bearer ${bootstrapToken}` },
         });
         if (!response.ok) throw new ConnectorUnavailableError();
@@ -469,7 +469,7 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
       try {
         const response = await fetchImpl(`${resolveConnectorBaseUrl(baseUrl)}/api/bootstrap`, {
           method: "POST",
-          credentials: "same-origin",
+          credentials: resolveConnectorBaseUrl(baseUrl) ? "include" : "same-origin",
           headers: {
             Accept: "application/json",
             Authorization: `Bearer ${bootstrapToken}`,
@@ -499,7 +499,7 @@ export function createConnectorSessionClient(fetchImpl: typeof fetch, baseUrl: s
       const generation = ++sessionGeneration;
       try {
         const response = await fetchImpl(`${resolveConnectorBaseUrl(baseUrl)}/api/session`, {
-          credentials: "same-origin",
+          credentials: resolveConnectorBaseUrl(baseUrl) ? "include" : "same-origin",
           headers: { Accept: "application/json" },
         });
         if (response.status === 401) {

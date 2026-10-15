@@ -18,6 +18,8 @@ import { RuleSyncService, RuleSyncServiceError } from "../sync/service.js";
 import { inspectRootSuggestions, resolveRootSuggestionPaths, type RootSuggestionCandidate } from "../rules/root-suggestions.js";
 import type { RuleRootDiscoveryProfile } from "../rules/formats.js";
 import { ConnectorStateStore, type ConnectorStateSnapshot } from "../state/store.js";
+import { EvaluationService } from "../evaluation/service.js";
+import { parseCaseInput, parseHumanReview } from "../evaluation/validation.js";
 
 const LOOPBACK_ADDRESS = "127.0.0.1";
 const JSON_HEADERS = {
@@ -38,6 +40,7 @@ interface ConnectorServerOptions {
   isRuleRootAuthorized?: (request: IncomingMessage, rootId: string) => boolean;
   sessions?: RuleSessionStore;
   stateStore?: ConnectorStateStore;
+  evaluation?: EvaluationService;
   bootstrapToken?: string;
   homeDirectory?: string;
   claudeConfigDirectory?: string;
@@ -296,6 +299,7 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
   const sessions = options.sessions ?? new RuleSessionStore(options.bootstrapToken);
   const suggestions = resolveRootSuggestionPaths(options.homeDirectory ?? homedir(), options.claudeConfigDirectory ?? process.env.CLAUDE_CONFIG_DIR);
   const sync = options.sync ?? new RuleSyncService(rules);
+  const evaluation = options.evaluation;
   const stateStore = options.stateStore;
   let temporarilyUnavailableGrants: ConnectorStateSnapshot["roots"] = [];
   const exportRootGrants = () => {
@@ -317,6 +321,100 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
     const id = requestId();
     const url = new URL(request.url ?? "/", `http://${LOOPBACK_ADDRESS}`);
     const { pathname } = url;
+
+    const hostHeader = request.headers.host;
+    if (hostHeader && !/^(?:127\.0\.0\.1|localhost)(?::\d{1,5})?$/.test(hostHeader)) {
+      writeJson(response, 403, { code: "HOST_DENIED", message: "请求 Host 必须是本机回环地址。", requestId: id });
+      return;
+    }
+
+    if (pathname.startsWith("/api/")) {
+      const allowedOrigins = new Set((process.env.SKILLSTUDIO_WEB_ORIGINS ?? "http://127.0.0.1:5173,http://127.0.0.1:4173,http://127.0.0.1:8080")
+        .split(",").map((value) => value.trim()).filter((value) => {
+          try { const parsed = new URL(value); return parsed.protocol === "http:" && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost") && parsed.origin === value; }
+          catch { return false; }
+        }));
+      const origin = request.headers.origin;
+      if (origin !== undefined && !allowedOrigins.has(origin)) { writeJson(response, 403, { code: "ORIGIN_DENIED", message: "Web 来源未获授权。", requestId: id }); return; }
+      if (origin) {
+        response.setHeader("Access-Control-Allow-Origin", origin);
+        response.setHeader("Access-Control-Allow-Credentials", "true");
+        response.setHeader("Vary", "Origin");
+      }
+      if (request.method === "OPTIONS") {
+        response.writeHead(204, { "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, Authorization" });
+        response.end();
+        return;
+      }
+    }
+
+    if (pathname.startsWith("/api/evaluation/")) {
+      const origin = request.headers.origin;
+      if (request.method !== "GET" && !origin && !request.headers.authorization) {
+        writeJson(response, 403, { code: "ORIGIN_REQUIRED", message: "写入请求需要可信来源。", requestId: id }); return;
+      }
+      if (!evaluation) { writeJson(response, 404, notFound(id)); return; }
+      const owner = sessions.getSessionId(request);
+      if (!isRuleSessionAuthorized(request) || !owner) { writeJson(response, 401, unauthorized(id)); return; }
+      const caseId = pathname.match(/^\/api\/evaluation\/cases\/([0-9a-f-]{36})$/)?.[1];
+      const preflightCaseId = pathname.match(/^\/api\/evaluation\/cases\/([0-9a-f-]{36})\/preflight$/)?.[1];
+      const groupId = pathname.match(/^\/api\/evaluation\/run-groups\/([0-9a-f-]{36})$/)?.[1];
+      const cancelGroupId = pathname.match(/^\/api\/evaluation\/run-groups\/([0-9a-f-]{36})\/cancel$/)?.[1];
+      const cancelExecutionIds = pathname.match(/^\/api\/evaluation\/run-groups\/([0-9a-f-]{36})\/executions\/([0-9a-f-]{36})\/cancel$/);
+      const logIds = pathname.match(/^\/api\/evaluation\/run-groups\/([0-9a-f-]{36})\/executions\/([0-9a-f-]{36})\/log$/);
+      try {
+        if (pathname === "/api/evaluation/cases" && request.method === "GET") { writeJson(response, 200, createEnvelope(id, evaluation.listCases(owner))); return; }
+        if (pathname === "/api/evaluation/cases" && request.method === "POST" || caseId && request.method === "PUT") {
+          const input = parseCaseInput(await readJsonBody(request));
+          if (!input) { writeJson(response, 400, { code: "INVALID_CASE", message: "测试案例字段无效。", requestId: id }); return; }
+          const summary = rules.listRules().find((rule) => rule.id === input.skillRuleId && rule.format === "skill");
+          if (!summary || !isRuleRootAuthorized(request, summary.rootId)) { writeJson(response, 403, { code: "SKILL_NOT_AUTHORIZED", message: "Skill 不在已授权目录中。", requestId: id }); return; }
+          writeJson(response, caseId ? 200 : 201, createEnvelope(id, await evaluation.saveCase(owner, input, caseId)));
+          return;
+        }
+        if (caseId && request.method === "GET") { const value = evaluation.getCase(owner, caseId); writeJson(response, value ? 200 : 404, value ? createEnvelope(id, value) : notFound(id)); return; }
+        if (preflightCaseId && request.method === "POST") {
+          const value = evaluation.getCase(owner, preflightCaseId);
+          const summary = value && rules.listRules().find((rule) => rule.id === value.skillRuleId);
+          if (!value || !summary || !isRuleRootAuthorized(request, summary.rootId)) { writeJson(response, 404, notFound(id)); return; }
+          writeJson(response, 200, createEnvelope(id, await evaluation.preflight(owner, preflightCaseId)));
+          return;
+        }
+        if (pathname === "/api/evaluation/run-groups" && request.method === "GET") { writeJson(response, 200, createEnvelope(id, evaluation.listGroups(owner))); return; }
+        if (pathname === "/api/evaluation/run-groups" && request.method === "POST") {
+          const body = await readJsonBody(request);
+          if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 1 || typeof (body as { preparedId?: unknown }).preparedId !== "string") {
+            writeJson(response, 400, { code: "INVALID_REQUEST", message: "缺少预检编号。", requestId: id }); return;
+          }
+          writeJson(response, 201, createEnvelope(id, await evaluation.start(owner, (body as { preparedId: string }).preparedId)));
+          return;
+        }
+        if (groupId && request.method === "GET") { const value = evaluation.getGroup(owner, groupId); writeJson(response, value ? 200 : 404, value ? createEnvelope(id, value) : notFound(id)); return; }
+        if (cancelGroupId && request.method === "POST") { const canceled = await evaluation.cancel(owner, cancelGroupId); writeJson(response, canceled ? 200 : 404, canceled ? createEnvelope(id, { canceled: true }) : notFound(id)); return; }
+        if (cancelExecutionIds && request.method === "POST") { const canceled = await evaluation.cancelExecution(owner, cancelExecutionIds[1]!, cancelExecutionIds[2]!); writeJson(response, canceled ? 200 : 404, canceled ? createEnvelope(id, { canceled: true }) : notFound(id)); return; }
+        if (pathname === "/api/evaluation/reviews" && request.method === "POST") {
+          const review = parseHumanReview(await readJsonBody(request));
+          if (!review) { writeJson(response, 400, { code: "INVALID_REVIEW", message: "人工评价无效。", requestId: id }); return; }
+          const { groupId: reviewedGroupId, ...fields } = review;
+          writeJson(response, 200, createEnvelope(id, await evaluation.review(owner, reviewedGroupId, fields)));
+          return;
+        }
+        if (logIds && request.method === "GET") {
+          const kind = url.searchParams.get("kind");
+          if (kind !== "stdout" && kind !== "stderr") { writeJson(response, 400, { code: "INVALID_REQUEST", message: "日志类型无效。", requestId: id }); return; }
+          writeJson(response, 200, createEnvelope(id, await evaluation.readLog(owner, logIds[1]!, logIds[2]!, kind)));
+          return;
+        }
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : "EVALUATION_FAILED";
+        const conflict = ["CASE_CHANGED", "PREFLIGHT_CHANGED", "PREFLIGHT_BLOCKED"].includes(reason);
+        writeJson(response, conflict ? 409 : reason.endsWith("_NOT_FOUND") ? 404 : 400,
+          { code: conflict ? reason : reason.endsWith("_NOT_FOUND") ? "NOT_FOUND" : "EVALUATION_FAILED", message: reason, requestId: id });
+        return;
+      }
+      writeJson(response, 404, notFound(id));
+      return;
+    }
 
     if (pathname === "/api/root-suggestions" && request.method === "POST") {
       if (!sessions.canBootstrap(request)) { writeJson(response, 401, unauthorized(id)); return; }
@@ -735,6 +833,7 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
     listen: () => listen(server, options.port, options.host ?? LOOPBACK_ADDRESS),
     close: () => close(server),
     async restore() {
+      await evaluation?.load();
       if (!stateStore) { sessions.activateBootstrapWindow(); return; }
       const snapshot = await stateStore.load();
       const referencedRootIds = new Set(snapshot.sessions.flatMap(({ rootIds }) => rootIds));

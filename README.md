@@ -1,12 +1,14 @@
 # SkillStudio
 
-> 面向个人开发者的本地多工具 AI Coding 规则工作台，用于发现、阅读、编辑并安全维护 `SKILL.md`、`CLAUDE.md` 与 `AGENTS.md`。
+> 面向个人开发者的本机 Skill 效果验证工作台：用 Codex 与 Claude Code 对真实任务执行四组对照，并保留判断依据。
 
 ## 项目目标
 
-SkillStudio 帮助同时使用多个 AI Coding 工具的个人开发者维护分散在本地项目中的规则文件。规则文件保留在用户明确授权的目录中；工作台不替代 IDE、模型或 Agent 宿主。
+SkillStudio 帮助开发者判断一份 Skill 在具体任务中是否改善 Codex 或 Claude Code 的结果。它组织案例、快照、运行与评价；真正执行任务的是本机安装的两个宿主 CLI。原有规则发现和原文编辑仍可用于准备 Skill。
 
-## MVP 范围
+新的产品主线与验收边界见[Skill 效果验证 MVP 规格](docs/superpowers/specs/2026-10-14-skill-evaluation-mvp-design.md)；Windows 本机运行及 Docker 网页部署见[本机验证说明](docs/skill-evaluation-local-mvp.md)。旧规则工作台功能记录在下文，不能替代 Skill 效果验证。
+
+## 既有规则工作台功能
 
 ### 目标范围
 

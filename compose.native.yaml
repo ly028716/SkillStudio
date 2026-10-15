@@ -1,0 +1,13 @@
+name: skillstudio-native
+
+services:
+  web:
+    build:
+      context: .
+      target: web-native
+      args:
+        VITE_CONNECTOR_BASE_URL: http://127.0.0.1:4317
+    image: skillstudio-web-native:local
+    ports:
+      - "127.0.0.1:8080:80"
+    restart: "no"

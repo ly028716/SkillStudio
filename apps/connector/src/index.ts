@@ -7,6 +7,7 @@ import { createConnectorServer } from "./http/server.js";
 import { parseConnectorPort } from "./port.js";
 import { RuleRepository } from "./rules/repository.js";
 import { ConnectorStateStore, connectorDataDirectory } from "./state/store.js";
+import { EvaluationService } from "./evaluation/service.js";
 
 const nonExecutingDiscoveryPort: HarnessDiscoveryPort = {
   find: async () => null,
@@ -24,13 +25,15 @@ const harnesses = createHarnessesService({
     deepseekSourceCheckout: null,
   }),
 });
+const rules = new RuleRepository();
 const connector = createConnectorServer({
   port,
   host: process.env.SKILLSTUDIO_HOST ?? "127.0.0.1",
   harnesses,
-  rules: new RuleRepository(),
+  rules,
   sessions: new RuleSessionStore(process.env.SKILLSTUDIO_BOOTSTRAP_TOKEN),
   stateStore: new ConnectorStateStore(connectorDataDirectory()),
+  evaluation: new EvaluationService(rules, connectorDataDirectory()),
 });
 
 void connector.restore().then(() => connector.listen()).then((listeningPort) => {

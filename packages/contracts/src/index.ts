@@ -101,6 +101,105 @@ export type RuleDetail = Omit<RuleSummary, "content"> & {
   content: string;
 };
 
+export type EvaluationHost = "codex" | "claude-code";
+export type EvaluationCheckKind = "file-exists" | "file-unchanged" | "text-contains" | "text-excludes" | "answer-contains" | "answer-excludes" | "command";
+export type EvaluationExecutionStatus = "queued" | "running" | "succeeded" | "failed" | "timed-out" | "canceled" | "interrupted" | "blocked";
+export type EvaluationCheckStatus = "passed" | "failed" | "unknown";
+export type EvaluationReviewStatus = "meets" | "does-not-meet" | "undetermined";
+
+export interface EvaluationCheckDefinition { id: string; kind: EvaluationCheckKind; target: string; value?: string }
+export interface EvaluationCaseInput {
+  name: string;
+  skillRuleId: string;
+  codexModel: string;
+  claudeModel: string;
+  projectPath: string;
+  task: string;
+  expected: string;
+  prohibited: string;
+  checks: EvaluationCheckDefinition[];
+  humanChecks: string[];
+  timeoutSeconds: number;
+  writePolicy: "read-only" | "workspace-write";
+}
+export interface EvaluationCaseRevision extends EvaluationCaseInput {
+  id: string;
+  revision: number;
+  ownerSessionId: string;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface EvaluationPreflightFact { status: "ready" | "blocked" | "unknown"; message: string; evidence?: string }
+export interface EvaluationHostPreflight {
+  host: EvaluationHost;
+  version: string | null;
+  facts: EvaluationPreflightFact[];
+  ready: boolean;
+}
+export interface EvaluationPreflight {
+  preparedId: string;
+  caseId: string;
+  caseRevision: number;
+  skillDigest: string;
+  fixtureDigest: string;
+  hosts: EvaluationHostPreflight[];
+  ready: boolean;
+  preparedAt: string;
+}
+export interface EvaluationCheckResult {
+  checkId: string;
+  status: EvaluationCheckStatus;
+  evidence: string;
+}
+export interface EvaluationExecution {
+  id: string;
+  host: EvaluationHost;
+  skillEnabled: boolean;
+  status: EvaluationExecutionStatus;
+  startedAt: string | null;
+  finishedAt: string | null;
+  hostVersion: string;
+  modelId: string;
+  configuration: string;
+  workDirectory: string;
+  stdoutPath: string;
+  stderrPath: string;
+  finalAnswer: string;
+  exitCode: number | null;
+  loadEvidence: "observed" | "not-observed" | "unknown";
+  changedFiles: string[];
+  checks: EvaluationCheckResult[];
+  error: string | null;
+}
+export interface EvaluationHumanReview {
+  host: EvaluationHost;
+  skillEnabled: boolean;
+  checkIndex: number;
+  status: EvaluationReviewStatus;
+  note: string;
+  evidence: string;
+  updatedAt: string;
+}
+export interface EvaluationRunGroup {
+  id: string;
+  ownerSessionId: string;
+  caseId: string;
+  caseRevision: number;
+  caseSnapshot: EvaluationCaseRevision;
+  skillDigest: string;
+  fixtureDigest: string;
+  skillSnapshotPath: string;
+  fixtureSnapshotPath: string;
+  createdAt: string;
+  completedAt: string | null;
+  status: "queued" | "running" | "completed" | "canceled" | "interrupted";
+  executions: EvaluationExecution[];
+  reviews: EvaluationHumanReview[];
+}
+export type EvaluationComparisonJudgment = "improved" | "regressed" | "no-improvement" | "insufficient-evidence" | "invalid-comparison";
+export interface EvaluationCheckComparison { checkId: string; baseline: string; skill: string; judgment: EvaluationComparisonJudgment }
+export interface EvaluationHostComparison { host: EvaluationHost; comparable: boolean; reason: string; checks: EvaluationCheckComparison[] }
+
 export interface RuleScanIssue {
   schemaVersion: typeof CONTRACT_SCHEMA_VERSION;
   code: string;

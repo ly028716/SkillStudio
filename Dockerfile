@@ -12,6 +12,9 @@ RUN npm ci
 
 COPY . .
 
+ARG VITE_CONNECTOR_BASE_URL=""
+ENV VITE_CONNECTOR_BASE_URL=${VITE_CONNECTOR_BASE_URL}
+
 RUN npm run build --workspace=@skillstudio/contracts \
  && npm run build --workspace=@skillstudio/harness-core \
  && npm run build --workspace=@skillstudio/connector \
@@ -42,6 +45,13 @@ CMD ["node", "--conditions=production", "apps/connector/dist/index.js"]
 FROM nginx:stable-alpine AS web
 
 COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=build /app/apps/web/dist/ /usr/share/nginx/html/
+
+EXPOSE 80
+
+FROM nginx:stable-alpine AS web-native
+
+COPY deploy/nginx-native.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /app/apps/web/dist/ /usr/share/nginx/html/
 
 EXPOSE 80
