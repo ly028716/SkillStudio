@@ -2,6 +2,8 @@
 
 Docker Compose 启动 Web 与 Connector。浏览器端口仅绑定本机回环地址；Connector 只加入 Compose 内部网络。规则文件保存在主机授权目录，配对授权与同步历史保存在 Docker 命名卷。
 
+两个容器默认不会随 Docker Engine 自动重启。安装后可在 Docker Desktop 手动启动 `skillstudio` 项目；也可在仓库根目录运行 `docker compose up -d`。关闭项目使用 `docker compose down`。
+
 ## Windows 一键安装
 
 确保 Docker Desktop 显示 **Engine running**，在仓库根目录运行：

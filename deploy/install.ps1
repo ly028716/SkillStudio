@@ -16,7 +16,10 @@ if ($LASTEXITCODE -ne 0) {
     throw "Docker Desktop is installed but its engine is not running. Start Docker Desktop, wait for 'Engine running', then retry."
 }
 
-$lines = if (Test-Path -LiteralPath $environmentFile) { @(Get-Content -LiteralPath $environmentFile) } else { @() }
+$lines = @()
+if (Test-Path -LiteralPath $environmentFile) {
+    $lines = @(Get-Content -LiteralPath $environmentFile)
+}
 $hostHome = $env:USERPROFILE.Replace('\', '/')
 $webPort = '8080'
 $hostHomeIndex = -1

@@ -40,7 +40,7 @@
 - `apps/connector/src/auth/sessions.ts`：提供已验证会话身份，不暴露 bootstrap 凭据。
 - `apps/connector/src/http/server.ts`：三个同步路由、输入校验、来源/目标根授权与错误映射。
 - `apps/web/src/api/client.ts`：创建预览、确认同步、读取同步记录及响应校验。
-- `apps/web/src/features/sync/SyncPreviewPanel.tsx`：目标选择、元数据输入、预览/差异/确认和错误恢复。
+- `apps/web/src/features/sync/SyncPreviewPanel.tsx`：目标选择、元数据输入、预览/差异/损失、确认和错误恢复。
 - `apps/web/src/features/rules/RulesLibraryPage.tsx`：从规则详情打开同步面板并显示最近结果。
 - `apps/web/src/styles.css`：差异、警告、冲突和响应式同步面板样式。
 - `tests/rule-converters.test.ts`：纯转换边界。

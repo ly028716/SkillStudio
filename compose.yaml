@@ -45,7 +45,7 @@ services:
       retries: 6
       start_period: 60s
     stop_grace_period: 15s
-    restart: unless-stopped
+    restart: "no"
 
   web:
     image: ${SKILLSTUDIO_IMAGE_PREFIX:-ghcr.io/ly028716/skillstudio}-web:${SKILLSTUDIO_IMAGE_TAG:-edge}
@@ -62,7 +62,7 @@ services:
       interval: 10s
       timeout: 3s
       retries: 6
-    restart: unless-stopped
+    restart: "no"
 
 volumes:
   skillstudio-data:
