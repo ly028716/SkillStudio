@@ -1,6 +1,6 @@
 # SkillStudio
 
-> 面向个人开发者的本机 Skill 效果验证工作台：用 Codex 与 Claude Code 对真实任务执行四组对照，并保留判断依据。
+> 面向个人开发者的本机 Skill 效果验证工作台：支持 Windows / macOS / Linux，按需用 Codex 与/或 Claude Code 对真实任务执行对照，并保留 Diff、耗时、Token 与评价依据。
 
 ## 项目目标
 
@@ -90,6 +90,14 @@ npm ci
 npm run dev
 ```
 
-一个终端会启动 Web 与 Connector 并打印一次性配对 token。打开 <http://127.0.0.1:5173>，在 60 秒内输入 token。
+一个终端会启动 Web 与 Connector 并打印一次性配对 token 以及带 `#bootstrap=` 哈希的 Quick pair URL（也可运行 `npm run dev -- --open` 自动打开浏览器）。打开后在 60 秒内完成目录勾选授权。
+
+如需在终端或 CI 中批量回归评测（支持自动触发正/负例、多轮 `pass@k` / `pass^k` 与静态 HTML 报告）：
+
+```powershell
+npm run cli -- init
+npm run cli -- validate skill-eval.yaml
+npm run cli -- run skill-eval.yaml --output ./eval-out --fail-on regression
+```
 
 Windows Docker Desktop 用户可在仓库根目录运行 `.\deploy\install.ps1`。脚本会初始化 `.env`、拉取 GHCR 镜像（未发布或不可用时从本地源码构建），并打印访问地址和配对 token。安装细节、升级及数据保留说明见[部署文档](docs/deployment-docker.md)。

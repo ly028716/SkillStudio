@@ -260,6 +260,16 @@ test("returns rule summaries and encodes optional filters", async () => {
   assert.deepEqual(result, rules);
   assert.deepEqual(request, {
     url: "http://127.0.0.1:4317/api/rules?q=review+plan&format=agents",
+    init: { credentials: "include", headers: { Accept: "application/json" } },
+  });
+
+  let sameOriginRequest: { url: string; init: RequestInit | undefined } | undefined;
+  await getRules(async (input, init) => {
+    sameOriginRequest = { url: String(input), init };
+    return response({ schemaVersion: "2026-09-10", requestId: "request-123", data: rules });
+  }, "");
+  assert.deepEqual(sameOriginRequest, {
+    url: "/api/rules",
     init: { credentials: "same-origin", headers: { Accept: "application/json" } },
   });
 });
@@ -354,10 +364,10 @@ test("renders evidence-backed Hermes and DeepSeek capability headlines", () => {
   assert.equal(reportHeadline(reports[2]!), "DeepSeek Harness · 已发现源码，仅静态诊断");
 });
 
-test("renders the display-only loading state before Connector results arrive", () => {
+test("renders the session restore loading state before Connector results arrive", () => {
   const markup = renderToStaticMarkup(createElement(statusScreen.App));
 
-  assert.match(markup, /正在读取本地发现证据/);
+  assert.match(markup, /正在恢复已配对会话/);
   assert.doesNotMatch(markup, /API.?key|开始执行|运行 Harness/i);
 });
 
@@ -373,7 +383,7 @@ test("sync client sends paired requests with same-origin credentials and confirm
     return response({ schemaVersion: "2026-09-10", requestId: "request-123", data: responses.shift() });
   }, "http://127.0.0.1:4317");
   await api.bootstrap("bootstrap-token", ["C:\\rules"]);
-  assert.equal(requests[0]?.init?.credentials, "same-origin");
+  assert.equal(requests[0]?.init?.credentials, "include");
   assert.equal(new Headers(requests[0]?.init?.headers).get("Authorization"), "Bearer bootstrap-token");
   assert.deepEqual(await api.createSyncPreview(syncRequest), syncPreview);
   assert.deepEqual(await api.confirmSync(syncPreview.previewId), syncRecord);
@@ -384,7 +394,7 @@ test("sync client sends paired requests with same-origin credentials and confirm
   assert.deepEqual(JSON.parse(String(requests[1]?.init?.body)), syncRequest);
   assert.deepEqual(JSON.parse(String(requests[2]?.init?.body)), { previewId: "preview-123" });
   for (const request of requests.slice(1)) {
-    assert.equal(request.init?.credentials, "same-origin");
+    assert.equal(request.init?.credentials, "include");
     assert.equal(new Headers(request.init?.headers).has("Authorization"), false);
   }
 });
@@ -399,7 +409,7 @@ test("restores the active session roots from the cookie without a browser-held t
   assert.deepEqual(await api.restoreSession(), roots);
   assert.deepEqual(api.getRoots(), roots);
   assert.equal(requests[0]?.url, "http://127.0.0.1:4317/api/session");
-  assert.equal(requests[0]?.init?.credentials, "same-origin");
+  assert.equal(requests[0]?.init?.credentials, "include");
   assert.equal(new Headers(requests[0]?.init?.headers).has("Authorization"), false);
 });
 
@@ -417,8 +427,8 @@ test("restoreSession rejects an unauthorized or malformed session response", asy
 test("a late session restore cannot overwrite roots from a newer bootstrap", async () => {
   let resolveRestore!: (response: Response) => void;
   const delayedRestore = new Promise<Response>((resolve) => { resolveRestore = resolve; });
-  const newerRoots = [{ schemaVersion: "2026-09-10", id: "new-root", path: "C:\\new-rules" }];
-  const olderRoots = [{ schemaVersion: "2026-09-10", id: "old-root", path: "C:\\old-rules" }];
+  const newerRoots = [{ schemaVersion: "2026-09-10", id: "new-root", path: "C:\\new-rules", availability: "available" as const }];
+  const olderRoots = [{ schemaVersion: "2026-09-10", id: "old-root", path: "C:\\old-rules", availability: "available" as const }];
   const api = client.createConnectorSessionClient(async (input) => String(input).endsWith("/api/session")
     ? delayedRestore
     : Response.json({ schemaVersion: "2026-09-10", requestId: "bootstrap", data: { roots: newerRoots } }), "");

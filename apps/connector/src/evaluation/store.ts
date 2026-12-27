@@ -96,8 +96,21 @@ export class EvaluationStore {
       const group = image.groups.find((item) => item.ownerSessionId === ownerSessionId && item.id === groupId);
       if (!group) throw new Error("RUN_GROUP_NOT_FOUND");
       if (!group.caseSnapshot.humanChecks[review.checkIndex]) throw new Error("REVIEW_CHECK_NOT_FOUND");
-      group.reviews = group.reviews.filter((item) => item.host !== review.host || item.skillEnabled !== review.skillEnabled || item.checkIndex !== review.checkIndex);
+      const targetTrial = review.trialIndex ?? 1;
+      group.reviews = group.reviews.filter((item) =>
+        item.host !== review.host || item.skillEnabled !== review.skillEnabled || (item.trialIndex ?? 1) !== targetTrial || item.checkIndex !== review.checkIndex);
       group.reviews.push(structuredClone(review));
+      return group;
+    });
+  }
+
+  async deleteRunGroup(ownerSessionId: string, groupId: string): Promise<EvaluationRunGroup | null> {
+    return this.change((image) => {
+      const index = image.groups.findIndex((item) => item.ownerSessionId === ownerSessionId && item.id === groupId);
+      if (index < 0) return null;
+      const group = image.groups[index]!;
+      if (group.status === "queued" || group.status === "running") throw new Error("RUN_GROUP_ACTIVE");
+      image.groups.splice(index, 1);
       return group;
     });
   }

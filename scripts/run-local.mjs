@@ -5,9 +5,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const mode = process.argv[2] ?? "development";
+const args = process.argv.slice(2);
+const shouldOpen = args.includes("--open");
+const mode = args.find((arg) => !arg.startsWith("-")) ?? "development";
 if (mode !== "development" && mode !== "production") {
-  process.stderr.write("Usage: npm run dev | npm start\n");
+  process.stderr.write("Usage: npm run dev [-- --open] | npm start [-- --open]\n");
   process.exit(2);
 }
 
@@ -23,11 +25,26 @@ if (!environment.SKILLSTUDIO_BOOTSTRAP_TOKEN?.trim()) {
 }
 
 const webUrl = mode === "development" ? "http://127.0.0.1:5173" : "http://127.0.0.1:4173";
+const quickPairUrl = `${webUrl}/#bootstrap=${environment.SKILLSTUDIO_BOOTSTRAP_TOKEN}`;
 process.stdout.write(`SkillStudio ${mode} mode\n`);
 process.stdout.write(`Web: ${webUrl}\n`);
 process.stdout.write("Connector: http://127.0.0.1:4317\n");
 process.stdout.write(`Bootstrap token: ${environment.SKILLSTUDIO_BOOTSTRAP_TOKEN}\n`);
+process.stdout.write(`Quick pair URL: ${quickPairUrl}\n`);
 process.stdout.write("Stop both services with Ctrl+C.\n\n");
+
+function openBrowser(targetUrl) {
+  const opener = process.platform === "win32"
+    ? { command: "cmd.exe", args: ["/c", "start", "", targetUrl] }
+    : process.platform === "darwin"
+      ? { command: "open", args: [targetUrl] }
+      : { command: "xdg-open", args: [targetUrl] };
+  const child = spawn(opener.command, opener.args, { detached: true, stdio: "ignore", windowsHide: true });
+  child.once("error", () => {
+    process.stderr.write(`Could not open browser automatically. Open: ${targetUrl}\n`);
+  });
+  child.unref();
+}
 
 const commands = mode === "development"
   ? [["dev:connector"], ["dev:web"]]
@@ -36,10 +53,12 @@ const npmCli = process.env.npm_execpath;
 const children = new Set();
 let stopping = false;
 let exitCode = 0;
+let openTimer = null;
 
 function shutdown(signal) {
   if (stopping) return;
   stopping = true;
+  if (openTimer) clearTimeout(openTimer);
   for (const child of children) child.kill(signal);
   const forceStop = setTimeout(() => {
     for (const child of children) child.kill("SIGKILL");
@@ -74,4 +93,11 @@ for (const [script] of commands) {
     }
     if (stopping && children.size === 0) process.exitCode = exitCode;
   });
+}
+
+if (shouldOpen) {
+  openTimer = setTimeout(() => {
+    if (!stopping) openBrowser(quickPairUrl);
+  }, 1500);
+  openTimer.unref();
 }

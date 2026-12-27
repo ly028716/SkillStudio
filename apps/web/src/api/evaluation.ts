@@ -1,4 +1,4 @@
-import type { ApiEnvelope, EvaluationCaseInput, EvaluationCaseRevision, EvaluationHostComparison, EvaluationHumanReview, EvaluationPreflight, EvaluationRunGroup } from "@skillstudio/contracts";
+import type { ApiEnvelope, EvaluationCaseInput, EvaluationCaseRevision, EvaluationFileDiff, EvaluationHostComparison, EvaluationHumanReview, EvaluationPreflight, EvaluationRunGroup } from "@skillstudio/contracts";
 import { resolveConnectorBaseUrl } from "./client.js";
 
 export type EvaluationGroupDetail = EvaluationRunGroup & { comparisons: EvaluationHostComparison[] };
@@ -9,7 +9,7 @@ export class EvaluationRequestError extends Error {
 
 export function createEvaluationClient(fetchImpl: typeof fetch, baseUrl: string) {
   const base = resolveConnectorBaseUrl(baseUrl);
-  async function request<T>(endpoint: string, method: "GET" | "POST" | "PUT" = "GET", body?: unknown): Promise<T> {
+  async function request<T>(endpoint: string, method: "GET" | "POST" | "PUT" | "DELETE" = "GET", body?: unknown): Promise<T> {
     const response = await fetchImpl(`${base}${endpoint}`, { method, credentials: base ? "include" : "same-origin",
       headers: { Accept: "application/json", ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
@@ -28,9 +28,11 @@ export function createEvaluationClient(fetchImpl: typeof fetch, baseUrl: string)
     start: (preparedId: string) => request<EvaluationRunGroup>("/api/evaluation/run-groups", "POST", { preparedId }),
     listGroups: () => request<EvaluationRunGroup[]>("/api/evaluation/run-groups"),
     getGroup: (id: string) => request<EvaluationGroupDetail>(`/api/evaluation/run-groups/${encodeURIComponent(id)}`),
+    deleteGroup: (id: string) => request<{ deleted: boolean }>(`/api/evaluation/run-groups/${encodeURIComponent(id)}`, "DELETE"),
     cancel: (id: string) => request<{ canceled: boolean }>(`/api/evaluation/run-groups/${encodeURIComponent(id)}/cancel`, "POST", {}),
     cancelExecution: (groupId: string, executionId: string) => request<{ canceled: boolean }>(`/api/evaluation/run-groups/${encodeURIComponent(groupId)}/executions/${encodeURIComponent(executionId)}/cancel`, "POST", {}),
     review: (groupId: string, review: Omit<EvaluationHumanReview, "updatedAt">) => request<EvaluationRunGroup>("/api/evaluation/reviews", "POST", { groupId, ...review }),
     log: (groupId: string, executionId: string, kind: "stdout" | "stderr") => request<string>(`/api/evaluation/run-groups/${encodeURIComponent(groupId)}/executions/${encodeURIComponent(executionId)}/log?kind=${kind}`),
+    diff: (groupId: string, executionId: string) => request<EvaluationFileDiff[]>(`/api/evaluation/run-groups/${encodeURIComponent(groupId)}/executions/${encodeURIComponent(executionId)}/diff`),
   };
 }

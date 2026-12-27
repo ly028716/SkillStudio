@@ -1,8 +1,11 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import type { EvaluationCheckDefinition, EvaluationCheckResult } from "@skillstudio/contracts";
+
+const MAX_COMMAND_OUTPUT_BYTES = 4096;
+const MAX_SNIPPET_CHARS = 300;
 
 function within(root: string, relative: string): string | null {
   if (!relative || path.isAbsolute(relative)) return null;
@@ -25,16 +28,68 @@ async function fileHash(root: string, relative: string): Promise<string | null> 
   } catch { return null; }
 }
 
-async function commandCheck(workDirectory: string, target: string, value: string | undefined): Promise<EvaluationCheckResult["status"]> {
+function killCommandTree(child: ChildProcess): void {
+  if (!child.pid) { child.kill(); return; }
+  if (process.platform === "win32") {
+    const killer = spawn("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { shell: false, windowsHide: true, stdio: "ignore" });
+    killer.once("error", () => { try { child.kill(); } catch { /* Already exited. */ } });
+    return;
+  }
+  try { process.kill(-child.pid, "SIGTERM"); } catch { try { child.kill("SIGTERM"); } catch { /* Already exited. */ } }
+  const forceTimer = setTimeout(() => {
+    try { process.kill(-child.pid!, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch { /* Already exited. */ } }
+  }, 1000);
+  forceTimer.unref();
+}
+
+function appendBounded(current: Buffer, chunk: Buffer): Buffer {
+  if (current.byteLength >= MAX_COMMAND_OUTPUT_BYTES) return current;
+  const remaining = MAX_COMMAND_OUTPUT_BYTES - current.byteLength;
+  return Buffer.concat([current, chunk.subarray(0, remaining)]);
+}
+
+function formatSnippet(stdout: Buffer, stderr: Buffer): string {
+  const text = (stderr.byteLength > 0 ? stderr : stdout).toString("utf8").replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  return text.length > MAX_SNIPPET_CHARS ? `${text.slice(0, MAX_SNIPPET_CHARS)}…` : text;
+}
+
+async function commandCheck(workDirectory: string, target: string, value: string | undefined): Promise<{ status: EvaluationCheckResult["status"]; detail: string }> {
   let args: unknown;
-  try { args = JSON.parse(value ?? "[]"); } catch { return "unknown"; }
-  if (!Array.isArray(args) || !args.every((arg) => typeof arg === "string" && arg.length <= 2000) || target.trim() === "") return "unknown";
+  try { args = JSON.parse(value ?? "[]"); } catch { return { status: "unknown", detail: "参数不是有效的 JSON 字符串数组" }; }
+  if (!Array.isArray(args) || !args.every((arg) => typeof arg === "string" && arg.length <= 2000) || target.trim() === "") {
+    return { status: "unknown", detail: "命令或参数无效" };
+  }
   return new Promise((resolve) => {
     let settled = false;
-    const child = spawn(target, args as string[], { cwd: workDirectory, shell: false, windowsHide: true, stdio: "ignore" });
-    const timer = setTimeout(() => { child.kill(); if (!settled) { settled = true; resolve("unknown"); } }, 30_000);
-    child.once("error", () => { clearTimeout(timer); if (!settled) { settled = true; resolve("unknown"); } });
-    child.once("close", (code) => { clearTimeout(timer); if (!settled) { settled = true; resolve(code === 0 ? "passed" : "failed"); } });
+    let stdout: Buffer = Buffer.alloc(0);
+    let stderr: Buffer = Buffer.alloc(0);
+    const child = spawn(target, args as string[], {
+      cwd: workDirectory,
+      shell: false,
+      windowsHide: true,
+      detached: process.platform !== "win32",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    child.stdout?.on("data", (chunk: Buffer) => { stdout = appendBounded(stdout, chunk); });
+    child.stderr?.on("data", (chunk: Buffer) => { stderr = appendBounded(stderr, chunk); });
+    const finish = (status: EvaluationCheckResult["status"], detail: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ status, detail });
+    };
+    const timer = setTimeout(() => {
+      killCommandTree(child);
+      const snippet = formatSnippet(stdout, stderr);
+      finish("unknown", snippet ? `超时 (30s) · ${snippet}` : "超时 (30s)");
+    }, 30_000);
+    child.once("error", (error) => finish("unknown", `启动失败 · ${error.message}`));
+    child.once("close", (code) => {
+      const snippet = formatSnippet(stdout, stderr);
+      const exitLabel = code === null ? "未返回退出码" : `exit ${code}`;
+      finish(code === 0 ? "passed" : "failed", snippet ? `${exitLabel} · ${snippet}` : exitLabel);
+    });
   });
 }
 
@@ -52,8 +107,8 @@ export async function evaluateChecks(checks: EvaluationCheckDefinition[], fixtur
     }
     const file = within(workDirectory, check.target);
     if (check.kind === "command") {
-      const status = await commandCheck(workDirectory, check.target, check.value);
-      results.push({ checkId: check.id, status, evidence: `${check.target} ${check.value ?? "[]"}` });
+      const outcome = await commandCheck(workDirectory, check.target, check.value);
+      results.push({ checkId: check.id, status: outcome.status, evidence: `${check.target} ${check.value ?? "[]"} · ${outcome.detail}` });
       continue;
     }
     if (!file) { results.push({ checkId: check.id, status: "unknown", evidence: "检查路径不在测试副本中。" }); continue; }

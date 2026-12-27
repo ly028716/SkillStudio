@@ -12,12 +12,12 @@ function inside(root: string, candidate: string): boolean {
   return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
-async function copyBounded(source: string, destination: string, limits: Limits): Promise<SnapshotManifest> {
-  if (!path.isAbsolute(source) || !path.isAbsolute(destination)) throw new Error("快照路径必须是绝对路径。");
+async function traverseBounded(source: string, destination: string | null, limits: Limits): Promise<SnapshotManifest> {
+  if (!path.isAbsolute(source) || (destination !== null && !path.isAbsolute(destination))) throw new Error("快照路径必须是绝对路径。");
   const sourceRoot = await realpath(source);
   const sourceStat = await lstat(source);
   if (!sourceStat.isDirectory() || sourceStat.isSymbolicLink()) throw new Error("快照来源必须是普通目录。");
-  if (inside(sourceRoot, destination) || inside(destination, sourceRoot)) throw new Error("快照目录不可与来源重叠。");
+  if (destination !== null && (inside(sourceRoot, destination) || inside(destination, sourceRoot))) throw new Error("快照目录不可与来源重叠。");
   const hash = createHash("sha256");
   const files: string[] = [];
   let bytes = 0;
@@ -43,22 +43,38 @@ async function copyBounded(source: string, destination: string, limits: Limits):
       const normalized = childRelative.split(path.sep).join("/");
       hash.update(normalized).update("\0").update(data).update("\0");
       files.push(normalized);
-      const targetPath = path.join(destination, childRelative);
-      await mkdir(path.dirname(targetPath), { recursive: true, mode: 0o700 });
-      await writeFile(targetPath, data, { flag: "wx", mode: 0o600 });
+      if (destination !== null) {
+        const targetPath = path.join(destination, childRelative);
+        await mkdir(path.dirname(targetPath), { recursive: true, mode: 0o700 });
+        await writeFile(targetPath, data, { flag: "wx", mode: 0o600 });
+      }
     }
   }
-  await mkdir(destination, { recursive: true, mode: 0o700 });
+  if (destination !== null) await mkdir(destination, { recursive: true, mode: 0o700 });
   await visit("");
-  return { digest: hash.digest("hex"), files, bytes, directory: destination };
+  return { digest: hash.digest("hex"), files, bytes, directory: destination ?? source };
+}
+
+export async function verifySnapshotDigest(source: string, limits: Limits, requireSkillManifest = false): Promise<SnapshotManifest> {
+  const manifest = await traverseBounded(source, null, limits);
+  if (requireSkillManifest && !manifest.files.includes("SKILL.md")) throw new Error("所选目录不包含 SKILL.md。");
+  return manifest;
 }
 
 export async function snapshotSkill(source: string, destination: string): Promise<SnapshotManifest> {
-  const manifest = await copyBounded(source, destination, skillLimits);
+  const manifest = await traverseBounded(source, destination, skillLimits);
   if (!manifest.files.includes("SKILL.md")) throw new Error("所选目录不包含 SKILL.md。");
   return manifest;
 }
 
 export function snapshotFixture(source: string, destination: string): Promise<SnapshotManifest> {
-  return copyBounded(source, destination, fixtureLimits);
+  return traverseBounded(source, destination, fixtureLimits);
+}
+
+export function hashSkillDirectory(source: string): Promise<SnapshotManifest> {
+  return verifySnapshotDigest(source, skillLimits, true);
+}
+
+export function hashFixtureDirectory(source: string): Promise<SnapshotManifest> {
+  return verifySnapshotDigest(source, fixtureLimits, false);
 }

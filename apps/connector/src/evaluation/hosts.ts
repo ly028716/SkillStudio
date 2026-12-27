@@ -1,15 +1,31 @@
 import { spawn } from "node:child_process";
-import { lstat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import type { EvaluationHost } from "@skillstudio/contracts";
 
 export interface HostCommand { executable: string; prefix: string[]; version: string; authentication: "ready" | "blocked" | "unknown" }
 
-async function regularFile(candidate: string): Promise<boolean> {
-  try { const stat = await lstat(candidate); return stat.isFile() && !stat.isSymbolicLink(); } catch { return false; }
+export interface CaptureResult { code: number | null; stdout: string; stderr: string }
+
+export interface DiscoverHostOptions {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  capture?: (executable: string, args: string[], timeoutMs?: number) => Promise<CaptureResult>;
+  resolveCandidates?: (host: EvaluationHost, platform: NodeJS.Platform, env: NodeJS.ProcessEnv) => Promise<Array<{ executable: string; prefix: string[] }>>;
 }
 
-function capture(executable: string, args: string[], timeoutMs = 5000): Promise<{ code: number | null; stdout: string; stderr: string }> {
+async function regularExecutable(candidate: string, requireExecutableBit: boolean): Promise<string | null> {
+  try {
+    const resolved = await realpath(candidate);
+    const info = await stat(resolved);
+    if (!info.isFile()) return null;
+    if (requireExecutableBit) await access(resolved, constants.X_OK);
+    return resolved;
+  } catch { return null; }
+}
+
+function defaultCapture(executable: string, args: string[], timeoutMs = 5000): Promise<CaptureResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(executable, args, { shell: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
@@ -22,14 +38,13 @@ function capture(executable: string, args: string[], timeoutMs = 5000): Promise<
   });
 }
 
-export async function discoverHostCommand(host: EvaluationHost): Promise<HostCommand | null> {
-  if (process.platform !== "win32") return null;
+async function resolveWindowsCandidates(host: EvaluationHost, capture: NonNullable<DiscoverHostOptions["capture"]>): Promise<Array<{ executable: string; prefix: string[] }>> {
   const name = host === "codex" ? "codex" : "claude";
   let paths: string[];
   try {
     const found = await capture("where.exe", [name]);
     paths = found.code === 0 ? found.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean) : [];
-  } catch { return null; }
+  } catch { return []; }
   const commands: Array<{ executable: string; prefix: string[] }> = [];
   for (const found of paths) {
     if (found.toLowerCase().endsWith(".exe")) commands.push({ executable: found, prefix: [] });
@@ -38,9 +53,48 @@ export async function discoverHostCommand(host: EvaluationHost): Promise<HostCom
     if (host === "codex") commands.push({ executable: process.execPath, prefix: [path.join(base, "node_modules", "@openai", "codex", "bin", "codex.js")] });
     else commands.push({ executable: path.join(base, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe"), prefix: [] });
   }
+  return commands;
+}
+
+async function resolvePosixCandidates(host: EvaluationHost, env: NodeJS.ProcessEnv): Promise<Array<{ executable: string; prefix: string[] }>> {
+  const name = host === "codex" ? "codex" : "claude";
+  const pathValue = env.PATH ?? "";
+  const seen = new Set<string>();
+  const commands: Array<{ executable: string; prefix: string[] }> = [];
+  for (const directory of pathValue.split(path.delimiter)) {
+    const trimmed = directory.trim();
+    if (!trimmed) continue;
+    const candidate = path.join(trimmed, name);
+    const resolved = await regularExecutable(candidate, true);
+    if (!resolved || seen.has(resolved)) continue;
+    seen.add(resolved);
+    commands.push({ executable: candidate, prefix: [] });
+  }
+  return commands;
+}
+
+export async function discoverHostCommand(host: EvaluationHost, options: DiscoverHostOptions = {}): Promise<HostCommand | null> {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const capture = options.capture ?? defaultCapture;
+  const isWindows = platform === "win32";
+  const commands = options.resolveCandidates
+    ? await options.resolveCandidates(host, platform, env)
+    : isWindows
+      ? await resolveWindowsCandidates(host, capture)
+      : await resolvePosixCandidates(host, env);
+  const seen = new Set<string>();
   for (const candidate of commands) {
-    if (!await regularFile(candidate.executable) || candidate.prefix.some((item) => !path.isAbsolute(item))) continue;
-    if (candidate.prefix.length && !await regularFile(candidate.prefix[0]!)) continue;
+    const resolvedExecutable = await regularExecutable(candidate.executable, !isWindows && options.resolveCandidates === undefined);
+    if (!resolvedExecutable || candidate.prefix.some((item) => !path.isAbsolute(item))) continue;
+    let validPrefix = true;
+    for (const prefixItem of candidate.prefix) {
+      if (!await regularExecutable(prefixItem, false)) { validPrefix = false; break; }
+    }
+    if (!validPrefix) continue;
+    const dedupeKey = `${isWindows ? resolvedExecutable.toLowerCase() : resolvedExecutable}\0${candidate.prefix.join("\0")}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
     try {
       const version = await capture(candidate.executable, [...candidate.prefix, "--version"]);
       const firstLine = version.stdout.trim().split(/\r?\n/)[0]?.trim();

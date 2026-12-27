@@ -102,17 +102,60 @@ export type RuleDetail = Omit<RuleSummary, "content"> & {
 };
 
 export type EvaluationHost = "codex" | "claude-code";
+export type EvaluationInvocationMode = "explicit" | "auto";
+export type EvaluationTriggerOutcome = "hit" | "missed" | "false-positive" | "correct-ignore" | "partial" | "unknown";
 export type EvaluationCheckKind = "file-exists" | "file-unchanged" | "text-contains" | "text-excludes" | "answer-contains" | "answer-excludes" | "command";
 export type EvaluationExecutionStatus = "queued" | "running" | "succeeded" | "failed" | "timed-out" | "canceled" | "interrupted" | "blocked";
 export type EvaluationCheckStatus = "passed" | "failed" | "unknown";
 export type EvaluationReviewStatus = "meets" | "does-not-meet" | "undetermined";
 
+export interface EvaluationTriggerAssessment {
+  mode: EvaluationInvocationMode;
+  expected: boolean;
+  observedCount: number;
+  totalSkillRuns: number;
+  outcome: EvaluationTriggerOutcome;
+  summary: string;
+}
+
+export interface EvaluationHostStats {
+  trials: number;
+  comparableTrials: number;
+  baselineSuccessRate: number | null;
+  skillSuccessRate: number | null;
+  skillPassAtK: boolean | null;
+  skillPassAllK: boolean | null;
+  avgBaselineDurationMs: number | null;
+  avgSkillDurationMs: number | null;
+  avgBaselineTokens: number | null;
+  avgSkillTokens: number | null;
+}
+
+export interface EvaluationUsage {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cachedInputTokens: number | null;
+  totalTokens: number | null;
+  costUsd: number | null;
+}
+
+export interface EvaluationFileDiff {
+  path: string;
+  status: "added" | "modified" | "deleted" | "binary" | "oversized";
+  diff: string;
+}
+
 export interface EvaluationCheckDefinition { id: string; kind: EvaluationCheckKind; target: string; value?: string }
 export interface EvaluationCaseInput {
   name: string;
   skillRuleId: string;
+  hosts?: EvaluationHost[];
   codexModel: string;
   claudeModel: string;
+  allowBash?: boolean;
+  invocationMode?: EvaluationInvocationMode;
+  expectTrigger?: boolean;
+  trials?: number;
   projectPath: string;
   task: string;
   expected: string;
@@ -155,6 +198,7 @@ export interface EvaluationExecution {
   id: string;
   host: EvaluationHost;
   skillEnabled: boolean;
+  trialIndex?: number;
   status: EvaluationExecutionStatus;
   startedAt: string | null;
   finishedAt: string | null;
@@ -170,10 +214,13 @@ export interface EvaluationExecution {
   changedFiles: string[];
   checks: EvaluationCheckResult[];
   error: string | null;
+  durationMs?: number | null;
+  usage?: EvaluationUsage | null;
 }
 export interface EvaluationHumanReview {
   host: EvaluationHost;
   skillEnabled: boolean;
+  trialIndex?: number;
   checkIndex: number;
   status: EvaluationReviewStatus;
   note: string;
@@ -197,8 +244,23 @@ export interface EvaluationRunGroup {
   reviews: EvaluationHumanReview[];
 }
 export type EvaluationComparisonJudgment = "improved" | "regressed" | "no-improvement" | "insufficient-evidence" | "invalid-comparison";
-export interface EvaluationCheckComparison { checkId: string; baseline: string; skill: string; judgment: EvaluationComparisonJudgment }
-export interface EvaluationHostComparison { host: EvaluationHost; comparable: boolean; reason: string; checks: EvaluationCheckComparison[] }
+export interface EvaluationCheckComparison {
+  checkId: string;
+  baseline: string;
+  skill: string;
+  judgment: EvaluationComparisonJudgment;
+  baselinePassed?: number;
+  skillPassed?: number;
+  comparableTrials?: number;
+}
+export interface EvaluationHostComparison {
+  host: EvaluationHost;
+  comparable: boolean;
+  reason: string;
+  checks: EvaluationCheckComparison[];
+  triggerAssessment?: EvaluationTriggerAssessment;
+  stats?: EvaluationHostStats;
+}
 
 export interface RuleScanIssue {
   schemaVersion: typeof CONTRACT_SCHEMA_VERSION;

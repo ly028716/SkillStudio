@@ -1,10 +1,13 @@
-import { readFile } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
-import type { EvaluationCaseInput, EvaluationCaseRevision, EvaluationHumanReview, EvaluationPreflight, EvaluationRunGroup } from "@skillstudio/contracts";
+import type { EvaluationCaseInput, EvaluationCaseRevision, EvaluationFileDiff, EvaluationHumanReview, EvaluationPreflight, EvaluationRunGroup } from "@skillstudio/contracts";
 import type { RuleRepository } from "../rules/repository.js";
 import { compareHostPair } from "./comparison.js";
-import { prepareEvaluation, type PreparedEvaluation } from "./preflight.js";
+import { buildExecutionDiffs } from "./diff.js";
+import { discoverHostCommand } from "./hosts.js";
+import { prepareEvaluation, resolveSelectedHosts, type PreparedEvaluation } from "./preflight.js";
 import { EvaluationRunner } from "./runner.js";
+import { hashFixtureDirectory, hashSkillDirectory } from "./snapshot.js";
 import { EvaluationStore } from "./store.js";
 
 export class EvaluationService {
@@ -24,7 +27,9 @@ export class EvaluationService {
   listGroups(owner: string): EvaluationRunGroup[] { return this.store.listRunGroups(owner); }
   getGroup(owner: string, id: string): (EvaluationRunGroup & { comparisons: ReturnType<typeof compareHostPair>[] }) | null {
     const group = this.store.getRunGroup(owner, id);
-    return group && { ...group, comparisons: [compareHostPair(group, "codex"), compareHostPair(group, "claude-code")] };
+    if (!group) return null;
+    const selectedHosts = resolveSelectedHosts(group.caseSnapshot);
+    return { ...group, comparisons: selectedHosts.map((host) => compareHostPair(group, host)) };
   }
 
   async preflight(owner: string, caseId: string): Promise<EvaluationPreflight> {
@@ -48,12 +53,25 @@ export class EvaluationService {
     const rule = await this.rules.getRule(latest.skillRuleId);
     const root = this.rules.listRoots().find((candidate) => candidate.id === rule.rootId);
     if (!root) throw new Error("RULE_ROOT_NOT_FOUND");
-    const checked = await prepareEvaluation(latest, rule, root.path, this.store.directory);
-    const same = checked.public.skillDigest === prepared.public.skillDigest && checked.public.fixtureDigest === prepared.public.fixtureDigest
-      && checked.public.ready && checked.public.hosts.every((host) => host.version === prepared.public.hosts.find((item) => item.host === host.host)?.version);
-    if (!same) throw new Error("PREFLIGHT_CHANGED");
+    const sourceSkill = path.dirname(path.join(root.path, ...rule.relativePath.split("/")));
+    const [skillDigest, fixtureDigest] = await Promise.all([
+      hashSkillDirectory(sourceSkill),
+      hashFixtureDirectory(latest.projectPath),
+    ]);
+    if (skillDigest.digest !== prepared.public.skillDigest || fixtureDigest.digest !== prepared.public.fixtureDigest) {
+      throw new Error("PREFLIGHT_CHANGED");
+    }
+    const selectedHosts = resolveSelectedHosts(latest);
+    const commands = await Promise.all(selectedHosts.map(async (host) => ({ host, command: await discoverHostCommand(host) })));
+    for (const { host, command } of commands) {
+      const prior = prepared.public.hosts.find((item) => item.host === host);
+      if (!command || command.authentication !== "ready" || !prior || command.version !== prior.version) {
+        throw new Error("PREFLIGHT_CHANGED");
+      }
+      prepared.commands[host] = command;
+    }
     this.prepared.delete(preparedId);
-    return this.runner.start(checked, owner);
+    return this.runner.start(prepared, owner);
   }
 
   cancel(owner: string, id: string): Promise<boolean> { return this.runner.cancel(owner, id); }
@@ -72,5 +90,24 @@ export class EvaluationService {
     if (path.dirname(filePath) !== safeDirectory) throw new Error("LOG_PATH_INVALID");
     const contents = await readFile(filePath, "utf8");
     return contents.slice(0, 200_000);
+  }
+
+  async readDiff(owner: string, groupId: string, executionId: string): Promise<EvaluationFileDiff[]> {
+    const group = this.store.getRunGroup(owner, groupId);
+    const execution = group?.executions.find((item) => item.id === executionId);
+    if (!group || !execution) throw new Error("EXECUTION_NOT_FOUND");
+    return buildExecutionDiffs(group.fixtureSnapshotPath, execution.workDirectory, execution.changedFiles);
+  }
+
+  async deleteRunGroup(owner: string, groupId: string): Promise<boolean> {
+    const deleted = await this.store.deleteRunGroup(owner, groupId);
+    if (!deleted) return false;
+    const runsRoot = path.resolve(this.store.directory, "evaluation", "runs");
+    const groupDirectory = path.resolve(runsRoot, groupId);
+    const relative = path.relative(runsRoot, groupDirectory);
+    if (relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
+      await rm(groupDirectory, { recursive: true, force: true });
+    }
+    return true;
   }
 }

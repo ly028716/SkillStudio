@@ -362,6 +362,7 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
       const cancelGroupId = pathname.match(/^\/api\/evaluation\/run-groups\/([0-9a-f-]{36})\/cancel$/)?.[1];
       const cancelExecutionIds = pathname.match(/^\/api\/evaluation\/run-groups\/([0-9a-f-]{36})\/executions\/([0-9a-f-]{36})\/cancel$/);
       const logIds = pathname.match(/^\/api\/evaluation\/run-groups\/([0-9a-f-]{36})\/executions\/([0-9a-f-]{36})\/log$/);
+      const diffIds = pathname.match(/^\/api\/evaluation\/run-groups\/([0-9a-f-]{36})\/executions\/([0-9a-f-]{36})\/diff$/);
       try {
         if (pathname === "/api/evaluation/cases" && request.method === "GET") { writeJson(response, 200, createEnvelope(id, evaluation.listCases(owner))); return; }
         if (pathname === "/api/evaluation/cases" && request.method === "POST" || caseId && request.method === "PUT") {
@@ -390,6 +391,7 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
           return;
         }
         if (groupId && request.method === "GET") { const value = evaluation.getGroup(owner, groupId); writeJson(response, value ? 200 : 404, value ? createEnvelope(id, value) : notFound(id)); return; }
+        if (groupId && request.method === "DELETE") { const deleted = await evaluation.deleteRunGroup(owner, groupId); writeJson(response, deleted ? 200 : 404, deleted ? createEnvelope(id, { deleted: true }) : notFound(id)); return; }
         if (cancelGroupId && request.method === "POST") { const canceled = await evaluation.cancel(owner, cancelGroupId); writeJson(response, canceled ? 200 : 404, canceled ? createEnvelope(id, { canceled: true }) : notFound(id)); return; }
         if (cancelExecutionIds && request.method === "POST") { const canceled = await evaluation.cancelExecution(owner, cancelExecutionIds[1]!, cancelExecutionIds[2]!); writeJson(response, canceled ? 200 : 404, canceled ? createEnvelope(id, { canceled: true }) : notFound(id)); return; }
         if (pathname === "/api/evaluation/reviews" && request.method === "POST") {
@@ -405,9 +407,13 @@ export function createConnectorServer(options: ConnectorServerOptions): Connecto
           writeJson(response, 200, createEnvelope(id, await evaluation.readLog(owner, logIds[1]!, logIds[2]!, kind)));
           return;
         }
+        if (diffIds && request.method === "GET") {
+          writeJson(response, 200, createEnvelope(id, await evaluation.readDiff(owner, diffIds[1]!, diffIds[2]!)));
+          return;
+        }
       } catch (error) {
         const reason = error instanceof Error ? error.message : "EVALUATION_FAILED";
-        const conflict = ["CASE_CHANGED", "PREFLIGHT_CHANGED", "PREFLIGHT_BLOCKED"].includes(reason);
+        const conflict = ["CASE_CHANGED", "PREFLIGHT_CHANGED", "PREFLIGHT_BLOCKED", "RUN_GROUP_ACTIVE"].includes(reason);
         writeJson(response, conflict ? 409 : reason.endsWith("_NOT_FOUND") ? 404 : 400,
           { code: conflict ? reason : reason.endsWith("_NOT_FOUND") ? "NOT_FOUND" : "EVALUATION_FAILED", message: reason, requestId: id });
         return;

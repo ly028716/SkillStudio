@@ -1,5 +1,5 @@
 import path from "node:path";
-import type { EvaluationCaseInput, EvaluationCheckDefinition, EvaluationHumanReview } from "@skillstudio/contracts";
+import type { EvaluationCaseInput, EvaluationCheckDefinition, EvaluationHost, EvaluationHumanReview, EvaluationInvocationMode } from "@skillstudio/contracts";
 
 function record(value: unknown): value is Record<string, unknown> { return !!value && typeof value === "object" && !Array.isArray(value); }
 function keys(value: Record<string, unknown>, allowed: string[]): boolean { return Object.keys(value).every((key) => allowed.includes(key)); }
@@ -10,11 +10,42 @@ function relative(value: string): boolean {
   return segments.every((part) => part !== "" && part !== "." && part !== ".." && !part.includes("\0"));
 }
 
+const VALID_HOSTS = new Set<EvaluationHost>(["codex", "claude-code"]);
+const MODEL_PATTERN = /^[a-zA-Z0-9._:/-]+$/;
+
+function validModelForSelection(value: unknown, selected: boolean): value is string {
+  if (selected) return bounded(value, 120) && MODEL_PATTERN.test(value);
+  return typeof value === "string" && value.length <= 120 && (value === "" || MODEL_PATTERN.test(value));
+}
+
 export function parseCaseInput(value: unknown): EvaluationCaseInput | null {
-  if (!record(value) || !keys(value, ["name", "skillRuleId", "codexModel", "claudeModel", "projectPath", "task", "expected", "prohibited", "checks", "humanChecks", "timeoutSeconds", "writePolicy"])) return null;
+  if (!record(value) || !keys(value, [
+    "name", "skillRuleId", "hosts", "codexModel", "claudeModel", "allowBash",
+    "invocationMode", "expectTrigger", "trials",
+    "projectPath", "task", "expected", "prohibited", "checks", "humanChecks", "timeoutSeconds", "writePolicy",
+  ])) return null;
+  let hosts: EvaluationHost[];
+  if (value.hosts === undefined) {
+    hosts = ["codex", "claude-code"];
+  } else {
+    if (!Array.isArray(value.hosts) || value.hosts.length < 1 || value.hosts.length > 2) return null;
+    if (!value.hosts.every((item) => typeof item === "string" && VALID_HOSTS.has(item as EvaluationHost))) return null;
+    if (new Set(value.hosts).size !== value.hosts.length) return null;
+    hosts = value.hosts as EvaluationHost[];
+  }
+  if (value.allowBash !== undefined && typeof value.allowBash !== "boolean") return null;
+  if (value.invocationMode !== undefined && value.invocationMode !== "explicit" && value.invocationMode !== "auto") return null;
+  if (value.expectTrigger !== undefined && typeof value.expectTrigger !== "boolean") return null;
+  if (value.trials !== undefined && (!Number.isSafeInteger(value.trials) || (value.trials as number) < 1 || (value.trials as number) > 10)) return null;
+  const allowBash = value.allowBash ?? false;
+  const invocationMode: EvaluationInvocationMode = value.invocationMode ?? "explicit";
+  const expectTrigger = value.expectTrigger ?? true;
+  const trials = (value.trials as number | undefined) ?? 1;
+  const needsCodex = hosts.includes("codex");
+  const needsClaude = hosts.includes("claude-code");
   if (!bounded(value.name, 120) || !bounded(value.skillRuleId, 200)
-    || !bounded(value.codexModel, 120) || !/^[a-zA-Z0-9._:/-]+$/.test(value.codexModel)
-    || !bounded(value.claudeModel, 120) || !/^[a-zA-Z0-9._:/-]+$/.test(value.claudeModel)
+    || !validModelForSelection(value.codexModel, needsCodex)
+    || !validModelForSelection(value.claudeModel, needsClaude)
     || !bounded(value.projectPath, 1000) || !path.isAbsolute(value.projectPath)
     || !bounded(value.task, 20_000) || !bounded(value.expected, 4000) || typeof value.prohibited !== "string" || value.prohibited.length > 4000
     || !Number.isSafeInteger(value.timeoutSeconds) || (value.timeoutSeconds as number) < 30 || (value.timeoutSeconds as number) > 3600
@@ -37,18 +68,43 @@ export function parseCaseInput(value: unknown): EvaluationCaseInput | null {
       ...(typeof item.value === "string" ? { value: item.value } : {}) });
   }
   if (new Set(checks.map((item) => item.id)).size !== checks.length) return null;
-  return { name: value.name, skillRuleId: value.skillRuleId, codexModel: value.codexModel, claudeModel: value.claudeModel, projectPath: value.projectPath, task: value.task,
-    expected: value.expected, prohibited: value.prohibited, checks, humanChecks: value.humanChecks as string[],
-    timeoutSeconds: value.timeoutSeconds as number, writePolicy: value.writePolicy };
+  return {
+    name: value.name,
+    skillRuleId: value.skillRuleId,
+    hosts,
+    codexModel: value.codexModel,
+    claudeModel: value.claudeModel,
+    allowBash,
+    invocationMode,
+    expectTrigger,
+    trials,
+    projectPath: value.projectPath,
+    task: value.task,
+    expected: value.expected,
+    prohibited: value.prohibited,
+    checks,
+    humanChecks: value.humanChecks as string[],
+    timeoutSeconds: value.timeoutSeconds as number,
+    writePolicy: value.writePolicy,
+  };
 }
 
 export function parseHumanReview(value: unknown): Omit<EvaluationHumanReview, "updatedAt"> & { groupId: string } | null {
-  if (!record(value) || !keys(value, ["groupId", "host", "skillEnabled", "checkIndex", "status", "note", "evidence"])
+  if (!record(value) || !keys(value, ["groupId", "host", "skillEnabled", "trialIndex", "checkIndex", "status", "note", "evidence"])
     || !bounded(value.groupId, 200) || (value.host !== "codex" && value.host !== "claude-code")
     || typeof value.skillEnabled !== "boolean"
+    || (value.trialIndex !== undefined && (!Number.isSafeInteger(value.trialIndex) || (value.trialIndex as number) < 1 || (value.trialIndex as number) > 10))
     || !Number.isSafeInteger(value.checkIndex) || (value.checkIndex as number) < 0
     || !["meets", "does-not-meet", "undetermined"].includes(String(value.status))
     || typeof value.note !== "string" || value.note.length > 4000 || typeof value.evidence !== "string" || value.evidence.length > 1000) return null;
-  return { groupId: value.groupId, host: value.host, skillEnabled: value.skillEnabled, checkIndex: value.checkIndex as number,
-    status: value.status as EvaluationHumanReview["status"], note: value.note, evidence: value.evidence };
+  return {
+    groupId: value.groupId,
+    host: value.host,
+    skillEnabled: value.skillEnabled,
+    ...(value.trialIndex === undefined ? {} : { trialIndex: value.trialIndex as number }),
+    checkIndex: value.checkIndex as number,
+    status: value.status as EvaluationHumanReview["status"],
+    note: value.note,
+    evidence: value.evidence,
+  };
 }

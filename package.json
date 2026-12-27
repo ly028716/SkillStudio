@@ -6,6 +6,9 @@
   "engines": {
     "node": ">=22.12.0 <26"
   },
+  "bin": {
+    "skillstudio": "./apps/connector/dist/cli/index.js"
+  },
   "workspaces": [
     "apps/*",
     "packages/*"
@@ -19,7 +22,8 @@
     "dev:connector": "npm run dev --workspace=@skillstudio/connector",
     "dev:web": "npm run dev --workspace=@skillstudio/web",
     "start:connector": "npm run start --workspace=@skillstudio/connector",
-    "preview:web": "npm run preview --workspace=@skillstudio/web"
+    "preview:web": "npm run preview --workspace=@skillstudio/web",
+    "cli": "tsx apps/connector/src/cli/index.ts"
   },
   "devDependencies": {
     "@types/node": "^22.20.2",
